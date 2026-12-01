@@ -3,7 +3,7 @@ package dev.ciderlight.backend;
 import org.jspecify.annotations.Nullable;
 
 /**
- * The on/off effects on the Ciderlight settings page (CiderlightSettingsScreen), all on by default. Each is saved to
+ * The on/off effects on the Shaders screen (CiderlightShadersScreen) of Ciderlight's settings, all on by default. Each is saved to
  * config/ciderlight.properties under its key. Shadows and Ambient Occlusion are live: MetalShaders checks them every
  * frame, so choosing them applies at once. Waving Plants, Water Reflections and Water Waves are compiled into the
  * pipelines: with hot apply (ShaderReload) a choice is staged until the Apply button commits it and rebuilds the

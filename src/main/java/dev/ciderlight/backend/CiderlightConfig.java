@@ -5,7 +5,7 @@ import dev.cidercore.api.ConfigFile;
 import org.jspecify.annotations.Nullable;
 
 /**
- * config/ciderlight.properties: what the Ciderlight settings page (CiderlightSettingsScreen) saves.
+ * config/ciderlight.properties: what Ciderlight's settings screens (CiderlightSettingsScreen and its section screens) save.
  *
  * <p>The file handling now lives in the core ({@link ConfigFile}); this class keeps the shader module's file name and
  * the two read/write helpers the settings classes use. Saving a key rewrites the file at once (so the next session

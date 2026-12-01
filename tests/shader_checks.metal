@@ -155,8 +155,13 @@ kernel void air_checks(constant FrameData *frames [[buffer(0)]], device float4 *
     out[76] = float4(air_density(frames[6], float3(31,80,19)), air_density(frames[6], float3(31,96,19)),
                     air_density(frames[6], float3(31,128,19)), air_density(frames[6], float3(31,176,19)));
     out[77] = float4(air_phase(1), air_phase(0.7071), air_phase(0), air_phase(-1));
-
-
+    // Fog sliders: half the medium, twice the mist height, half the reach and no sun/moon scattering.
+    out[78] = float4(air_density(frames[12], float3(31, 80, 19)), air_density(frames[14], float3(31, 164, 19)),
+                     air_range(frames[15]), air_density(frames[6], float3(31, 164, 19)));
+    AirVolume noShaftsOpen = march_air(frames[13], open, open, compare, clear, clear, clear, open, float3(0), float3(1,0,0), 128, 0.5);
+    AirVolume noShaftsBlocked = march_air(frames[13], blocked, blocked, compare, clear, clear, clear, open, float3(0), float3(1,0,0), 128, 0.5);
+    out[79] = float4(noShaftsOpen.scattering, noShaftsOpen.transmittance);
+    out[80] = float4(noShaftsBlocked.scattering, noShaftsBlocked.transmittance);
 }
 
 kernel void sky_checks(constant FrameData *frames [[buffer(0)]], device float4 *out [[buffer(1)]]) {

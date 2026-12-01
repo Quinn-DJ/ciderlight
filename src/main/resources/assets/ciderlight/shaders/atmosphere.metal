@@ -1,6 +1,8 @@
 // World-space mist shared by the air march and its numerical checks.
 static float air_range(constant FrameData &frame) {
-    return min(max(frame.airParams.x, 32.0), max(frame.fogParams.y, 32.0) * 0.98);
+    float range = min(max(frame.airParams.x, 32.0), max(frame.fogParams.y, 32.0) * 0.98);
+    // The Fog Reach slider (fogTuning.w) stretches or shortens that range: 1 is the tuned reach.
+    return clamp(range * frame.fogTuning.w, 32.0, 2048.0);
 }
 
 // Smooth, bounded value noise: world coordinates anchor the banks; slow wind is their only motion.
@@ -42,6 +44,7 @@ struct AirMedium {
     float3 scale;  // ground mist, veil and haze densities at the base height
     float2 drift;  // wind offset of the banks
     float base;    // mist base height
+    float height;  // how tall the layers are: 1 is the tuned 22/72/210-block falloff (Fog Height)
 };
 
 static AirMedium air_medium(constant FrameData &frame) {
@@ -49,9 +52,10 @@ static AirMedium air_medium(constant FrameData &frame) {
     float dawn = exp(-pow((sunHeight - 0.08) / 0.28, 2.0));
     AirMedium medium;
     medium.scale = float3(0.0026 * (0.55 + 0.75 * dawn), 0.0022, 0.00038) * frame.fogParams.z
-                 * smoothstep(0.1, 0.6, frame.fogParams.x) * frame.airParams.z;
+                 * smoothstep(0.1, 0.6, frame.fogParams.x) * frame.airParams.z * frame.fogTuning.x;
     medium.drift = float2(frame.params.x * 0.07, frame.params.x * 0.035);
     medium.base = frame.airParams.y;
+    medium.height = max(frame.fogTuning.z, 0.05);
     return medium;
 }
 
@@ -63,9 +67,9 @@ static float3 air_density_layers(AirMedium medium, Noise noise, float3 world) {
     float banks = smoothstep(0.20, 0.78, broad * 0.72 + detail * 0.28);
     // Keep a continuous scattering medium through treetops and hills, not only at sea level.
     // Banks shape the low mist; the broader veil keeps shafts visible between those banks.
-    float ground = exp(-height / 22.0) * (0.22 + 0.78 * banks);
-    float veil = exp(-height / 72.0) * (0.65 + 0.35 * broad);
-    float haze = exp(-height / 210.0);
+    float ground = exp(-height / (22.0 * medium.height)) * (0.22 + 0.78 * banks);
+    float veil = exp(-height / (72.0 * medium.height)) * (0.65 + 0.35 * broad);
+    float haze = exp(-height / (210.0 * medium.height));
     return float3(ground, veil, haze) * medium.scale;
 }
 

@@ -2,6 +2,7 @@ static void checkSky(id<MTLDevice> device, id<MTLLibrary> lib) {
     float f[7][444] = {0};
     f[0][441] = f[0][443] = 1;
     f[0][92] = f[0][94] = f[0][438] = 1; f[0][437] = 64;
+    f[0][368] = f[0][369] = f[0][370] = f[0][371] = 1; // fog sliders at their tuned value
     for (int i = 1; i < 7; i++) memcpy(f[i], f[0], sizeof(f[0]));
     f[1][440] = sqrtf(1-0.02f*0.02f); f[1][441] = 0.02f;
     f[2][441] = -1;

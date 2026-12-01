@@ -3,8 +3,8 @@ package dev.ciderlight.backend;
 import org.jspecify.annotations.Nullable;
 
 /**
- * The brightness and light colour sliders on the Ciderlight settings page (CiderlightSettingsScreen), in percent
- * (100% is the tuned look). They are live: MetalShaders reads the current value every frame, once into the light
+ * The brightness and light colour sliders on the Lighting screen (CiderlightLightingScreen) of Ciderlight's
+ * settings, in percent (100% is the tuned look). They are live: MetalShaders reads the current value every frame, once into the light
  * tuning fields of FrameData (ambient, torch, shadow, exposure, saturation) and once when the per-frame sun and sky
  * light colours are prepared (sunlight and ambient), so moving a slider changes the picture immediately without
  * rebuilding any pipeline. Explosion Light scales the short bursts queued by ExplosionLights on top of that.

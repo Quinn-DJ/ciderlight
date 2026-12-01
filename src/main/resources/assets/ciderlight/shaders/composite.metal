@@ -164,7 +164,8 @@ static AirVolume march_air(constant FrameData &frame, depth2d<float> nearMap, de
     // The low sun lights the mist most strongly (golden hour), and keeps doing so until it is at the horizon, but
     // somewhat less than at noon: looking towards it, the haze around the sun would glare.
     float3 direct = frame.sunColor.rgb * frame.sunDir.w * (moon ? 0.5 : 1.65 * (1.0 - 0.2 * frame.airNear.z))
-                  * smoothstep(0.0, 0.04, frame.sunDir.y) * air_phase(dot(V, frame.sunDir.xyz));
+                  * smoothstep(0.0, 0.04, frame.sunDir.y) * air_phase(dot(V, frame.sunDir.xyz))
+                  * frame.fogTuning.y;
     bool lit = any(direct > 0.0);
     // A lightning bolt shines through the air too, with its own shadows: shafts between the trees for a moment.
     bool flash = frame.lightning.w > 0.0;
@@ -458,14 +459,15 @@ fragment float4 composite_fragment(VOut in [[stage_in]],
         // render distance, and stays out of caves.
         if (!isSky && !cloud && frame.solarDir.w > 0.5) {
             float reach = dist * min(1.0, 192.0 / far);
-            float aerial = (1.0 - exp(-reach * reach * reach * 1.0e-6)) * 0.3 * smoothstep(0.1, 0.6, frame.fogParams.x);
+            float aerial = (1.0 - exp(-reach * reach * reach * 1.0e-6)) * 0.3 * frame.fogTuning.x
+                         * smoothstep(0.1, 0.6, frame.fogParams.x);
             color = mix(color, atmosphere_sky(frame, V) * 0.95, aerial);
         }
 
         // Screen-space shafts: march towards the sun and count how much open sky there is. Anything else blocks it,
         // clouds and distant terrain included, so light streams through the gaps between clouds. The volumetric
         // texture's alpha holds each pixel's distance as a fraction of the fog range, exactly 1 only for the sky.
-        float shaftStrength = lightStrength * in.lightOnScreen * (moon ? 0.45 : 1.0);
+        float shaftStrength = lightStrength * in.lightOnScreen * (moon ? 0.45 : 1.0) * frame.fogTuning.y;
         float2 delta = in.lightUV - in.uv;
         float falloff = saturate(1.0 - length(delta * float2(1.6, 1.0)) * 0.9);
         if (shaftStrength > 0.0 && falloff > 0.0) {

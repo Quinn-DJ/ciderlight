@@ -186,6 +186,8 @@ public final class MetalShaders implements Destroyable {
     private static final int BURST_LIGHTS = 8; // BURST_LIGHTS in frame.metal
     /** World render scale; composite (the final pass when there is no upscale) dithers only at 1.0. */
     private static final int FINAL_PARAMS_OFFSET = BURST_LIGHT_OFFSET + BURST_LIGHTS * 16;
+    /** Fog sliders (FogSetting): x density, y sun/moon scattering, z mist height, w reach (1 = the tuned look). */
+    private static final int FOG_TUNING_OFFSET = FINAL_PARAMS_OFFSET + 16;
     private static final int RAIN_GRID = 64;
     private static final int RAIN_CELL = 4;
     private static final int LIGHTNING_SHADOW_INDEX = 6;
@@ -222,7 +224,10 @@ public final class MetalShaders implements Destroyable {
     private static final String[] WATER_GLASS_SPRITES = {"water_overlay"};
     /** Particle sprites that are all flame or molten: drawn at full brightness like the flames of blocks. */
     private static final String[] FLAME_PARTICLES = {"flame", "soul_fire_flame", "copper_fire_flame", "lava"};
-    /** The block of FrameData from airNear up to waterParams; its end (after `reserved` in frame.metal) fixes the later offsets. */
+    /**
+     * The block of FrameData from airNear up to waterParams; its end (after fogTuning and `reserved` in frame.metal)
+     * fixes the later offsets. fogTuning took the first of the eleven reserved slots, so this stays 72 float4s.
+     */
     private static final int RESERVED_END = AIR_NEAR_OFFSET + 72 * 16;
     private static final int WATER_OFFSET = RESERVED_END;
     private static final int FAR_MATRIX_OFFSET = WATER_OFFSET + 16;
@@ -1192,7 +1197,10 @@ public final class MetalShaders implements Destroyable {
         }
         float renderDistance = MemoryUtil.memGetFloat(camera.fogContents() + 28L);
         this.sampleFrame.set(ValueLayout.JAVA_FLOAT, 372, renderDistance);
-        float fogRange = Math.min(FOG_DISTANCE, Math.max(renderDistance, 32.0F) * 0.98F);
+        // The Fog Reach slider stretches the same range the shader marches (air_range in atmosphere.metal), and the
+        // distant shadow map must cover it, or far shafts would sample outside the map after the slider is raised.
+        float fogRange = Math.clamp(Math.min(FOG_DISTANCE, Math.max(renderDistance, 32.0F) * 0.98F)
+            * FogSetting.REACH.scale(), 32.0F, 2048.0F);
         if (Math.abs(fogRange - this.previousFogRange) > 0.5F) {
             this.volumetricHistory = false;
             this.sampleFrame.set(ValueLayout.JAVA_FLOAT, 452, 0.0F);
@@ -2775,6 +2783,11 @@ public final class MetalShaders implements Destroyable {
             seg.set(ValueLayout.JAVA_FLOAT, LIGHT_TUNING_OFFSET + 12, LightSetting.SATURATION.scale());
             seg.set(ValueLayout.JAVA_FLOAT, LIGHT_SHADOW_OFFSET, LightSetting.SHADOW_DARKNESS.scale());
             seg.set(ValueLayout.JAVA_FLOAT, FINAL_PARAMS_OFFSET, this.renderScale());
+            // The Fog sliders are applied by the shaders where the air is marched, so only the four scales travel.
+            seg.set(ValueLayout.JAVA_FLOAT, FOG_TUNING_OFFSET, FogSetting.DENSITY.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, FOG_TUNING_OFFSET + 4, FogSetting.SHAFTS.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, FOG_TUNING_OFFSET + 8, FogSetting.HEIGHT.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, FOG_TUNING_OFFSET + 12, FogSetting.REACH.scale());
         }
         // cameraPos.w: the cloud base above the camera; with no clouds in the map nothing is under them.
         this.sampleFrame.set(ValueLayout.JAVA_FLOAT, 348, Double.isNaN(this.cloudBase) ? -1.0e9F : (float)(this.cloudBase - cameraPos.y));

@@ -4,7 +4,7 @@ import java.util.Locale;
 import org.jspecify.annotations.Nullable;
 
 /**
- * The shader quality on the Ciderlight settings page (CiderlightSettingsScreen): Low or High. Kept apart from the
+ * The shader quality on the Shaders screen (CiderlightShadersScreen) of Ciderlight's settings: Low or High. Kept apart from the
  * on/off switch (ShaderSetting), so turning the shaders off and on again keeps the chosen quality. Without a saved
  * choice Quality picks low for A-series GPUs and the plain M1 to M4, and high otherwise. Saved to
  * config/ciderlight.properties as "shaderQuality" = low|high; older files stored low/high in "shaders" and are read as

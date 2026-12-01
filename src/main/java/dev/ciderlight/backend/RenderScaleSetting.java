@@ -4,7 +4,7 @@ import java.util.Locale;
 import org.jspecify.annotations.Nullable;
 
 /**
- * The Render Scale choice on the Ciderlight settings page (CiderlightSettingsScreen): the world's resolution as a
+ * The Render Scale choice on the Shaders screen (CiderlightShadersScreen) of Ciderlight's settings: the world's resolution as a
  * fraction of the window's (RenderScale), or Auto, the quality's own (two thirds on Low, full on High). A change
  * applies immediately: GameRendererMixin sizes the world target from RenderScale every frame. Saved to
  * config/ciderlight.properties as "renderScale" (auto, or the fraction); -Dciderlight.renderScale still overrides it.

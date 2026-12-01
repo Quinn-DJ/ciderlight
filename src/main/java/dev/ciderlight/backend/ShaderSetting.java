@@ -4,7 +4,7 @@ import java.util.Locale;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Whether Ciderlight's shaders run: the on/off switch on the Ciderlight settings page (CiderlightSettingsScreen). The
+ * Whether Ciderlight's shaders run: the on/off switch on the Shaders screen (CiderlightShadersScreen) of Ciderlight's settings. The
  * quality is a separate setting (ShaderQuality), so turning the shaders off does not lose the Low/High choice: the
  * keybind (CiderlightKeybinds) turns this switch on and off and keeps the quality. Saved to
  * config/ciderlight.properties as "shaders" = on|off; older files stored off/low/high there and are read as on (the

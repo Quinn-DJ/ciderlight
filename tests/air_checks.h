@@ -1,8 +1,9 @@
 static void checkAir(id<MTLDevice> device, id<MTLLibrary> lib) {
-    float f[12][444] = {0};
+    float f[16][444] = {0};
     f[0][0] = f[0][5] = 1.0f / 112; f[0][10] = 0.001f; f[0][14] = 0.2f; f[0][15] = 1;
     f[0][416] = f[0][421] = 1.0f / 272; f[0][426] = 0.001f; f[0][430] = 0.2f; f[0][431] = 1;
     f[0][435] = 1; f[0][436] = 256; f[0][437] = 64; f[0][438] = 1;
+    f[0][368] = f[0][369] = f[0][370] = f[0][371] = 1; // fog sliders at their tuned value
     f[0][20] = 0.8f; f[0][21] = 0.6f; f[0][23] = 1;
     f[0][24] = f[0][25] = f[0][26] = 1; f[0][31] = 1;
     f[0][85] = 64; f[0][88] = 1; f[0][92] = 1; f[0][93] = 512; f[0][94] = 1;
@@ -23,11 +24,17 @@ static void checkAir(id<MTLDevice> device, id<MTLLibrary> lib) {
     f[10][92] = 0; // deep cave
     f[11][20] = f[11][440] = sqrtf(1-0.05f*0.05f);
     f[11][21] = f[11][441] = 0.05f; f[11][23] = 0.4096f; // continuous dawn shadow fade
+    // The fog sliders: half density, no sun scattering, twice the mist height, half the reach.
+    for (int i = 12; i < 16; i++) memcpy(f[i], f[6], sizeof(f[0]));
+    f[12][368] = 0.5f;
+    f[13][369] = 0;
+    f[14][370] = 2;
+    f[15][371] = 0.5f;
     NSError *error = nil;
     id<MTLComputePipelineState> state = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"air_checks"] error:&error];
     require(state != nil, error.description);
     id<MTLBuffer> uniforms = [device newBufferWithBytes:f length:sizeof(f) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> output = [device newBufferWithLength:78 * sizeof(simd_float4) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> output = [device newBufferWithLength:81 * sizeof(simd_float4) options:MTLResourceStorageModeShared];
     id<MTLTexture> open = texture(device, MTLPixelFormatDepth32Float, 1), blocked = texture(device, MTLPixelFormatDepth32Float, 1);
     id<MTLTexture> clear = texture(device, MTLPixelFormatRGBA32Float, 1);
     float one = 1, zero = 0, white[] = {1,1,1,1};
@@ -49,7 +56,7 @@ static void checkAir(id<MTLDevice> device, id<MTLLibrary> lib) {
     require(cb.status == MTLCommandBufferStatusCompleted, cb.error.description);
     simd_float4 *v = output.contents;
     float lengths[] = {0,0.1f,20,96,180,256};
-    for (int i = 0; i < 78; i++) for (int j = 0; j < 4; j++) require(isfinite(v[i][j]) && v[i][j] >= 0, @"Invalid air volume value");
+    for (int i = 0; i < 81; i++) for (int j = 0; j < 4; j++) require(isfinite(v[i][j]) && v[i][j] >= 0, @"Invalid air volume value");
     for (int l = 0; l < 6; l++) for (int d = 0; d < 5; d++) {
         float t = expf(-0.003f * lengths[l]);
         require(fabsf(v[l*5+d].w-t) < 0.00001f && fabsf(v[l*5+d].x-(1-t)) < 0.00001f, @"Air scattering/absorption violated Beer-Lambert energy conservation");
@@ -85,6 +92,10 @@ static void checkAir(id<MTLDevice> device, id<MTLLibrary> lib) {
     require(v[68].x-v[69].x > 0.07f, @"Low morning sun fails to illuminate mist");
     require(v[76].y > 0.0011f && v[76].z > 0.00065f, @"Insufficient scattering medium above sea level");
     require(v[77].x > v[77].y && v[77].y > v[77].z && v[77].z > v[77].w && v[77].x < 1.6f, @"Phase loses directionality or overexposes the solar core");
+    require(fabsf(v[78].x - v[76].x * 0.5f) < 0.00001f, @"Fog density slider did not halve the medium");
+    require(v[78].y > v[78].w, @"Mist height slider did not lift the fog");
+    require(fabsf(v[78].z - 128.0f) < 0.0001f, @"Fog reach slider did not shorten the fog range");
+    require(simd_distance(v[79], v[80]) < 0.000001f && simd_length(v[79].xyz) > 0.01f, @"Light shaft slider off still took sunlight or lost the sky's fill");
     printf("Hill shafts: direct contrast %.3f, high hill %.3f, side view %.3f; nearby transmission %.3f\n", beam, highBeam, v[72].x-v[73].x, v[74].w);
-    puts("78 atmosphere/glass cases pass: volume integration, near/far RGB transmission, surface tint, underwater tint, and receiver depth.");
+    puts("81 atmosphere/glass cases pass: volume integration, near/far RGB transmission, surface tint, underwater tint, and receiver depth.");
 }
