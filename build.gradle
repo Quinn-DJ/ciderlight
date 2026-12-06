@@ -12,7 +12,7 @@ dependencies {
 
 	// Non-remapping Loom (MC 26.x is unobfuscated): a plain project dependency is the documented
 	// cross-project form. A standalone build of this folder instead consumes the core published
-	// to mavenLocal (see README / PLAN.md §3.5).
+	// to mavenLocal (see README).
 	if (rootProject.findProject(':cidercore') != null) {
 		implementation project(':cidercore')
 	} else {
