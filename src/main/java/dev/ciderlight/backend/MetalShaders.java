@@ -1058,6 +1058,7 @@ public final class MetalShaders implements Destroyable {
         this.mainDepth = depthTexture;
         this.mainWidth = width;
         this.mainHeight = height;
+        ProjectionJitter.setInputSize(width, height);
         this.opaqueSnapshotThisFrame = false;
         this.latchLiveToggles();
         this.ensureShadowHistory();

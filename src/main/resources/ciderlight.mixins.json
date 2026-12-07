@@ -10,7 +10,8 @@
     "LevelRendererMixin",
     "EntityRendererMixin",
     "BlockEntityRenderDispatcherMixin",
-    "ClientPacketListenerMixin"
+    "ClientPacketListenerMixin",
+    "ProjectionJitterMixin"
   ],
   "injectors": {
     "defaultRequire": 1
