@@ -102,6 +102,11 @@ import dev.cidercore.backend.Prebuild;
  */
 public final class MetalShaders implements Destroyable {
     private static final Logger LOGGER = LogUtils.getLogger();
+    /**
+     * -Dciderlight.taaProbe=true: once, create a MetalFX temporal scaler for this frame's sizes, log whether MetalFX
+     * takes them, and log the projection's depth convention. Rendering is not changed.
+     */
+    private static final boolean TAA_PROBE = Boolean.getBoolean("ciderlight.taaProbe");
     private static final boolean DEBUG = Boolean.getBoolean("ciderlight.shaderDebug");
     private static final boolean VL_HISTORY = !"false".equals(System.getProperty("ciderlight.vlHistory"));
 
@@ -455,6 +460,9 @@ public final class MetalShaders implements Destroyable {
     private long mainDepth;
     private int mainWidth;
     private int mainHeight;
+    /** TAA probe: the scaler was already tried, and the projection was already logged (-Dciderlight.taaProbe). */
+    private boolean taaProbeDone;
+    private boolean taaProbeProjection;
     private boolean shadowValid;
     private boolean sunActive;
     /**
@@ -1169,6 +1177,18 @@ public final class MetalShaders implements Destroyable {
         TerrainDraw camera = this.terrainDraws.getFirst();
         Matrix4f view = readMatrix(camera.terrainContents());
         Matrix4f proj = readMatrix(camera.projectionContents());
+        if (TAA_PROBE && !this.taaProbeProjection) {
+            this.taaProbeProjection = true;
+            // JOML names elements m<column><row>, so z_ndc = (m22*z + m32) / (m23*z + m33) in view space. Evaluate it
+            // at two view depths rather than reading the sign of one coefficient: whichever way the projection is
+            // built, a depth that falls with distance is reversed-Z (1 at the near plane, 0 at the far one).
+            float ndcNear = (proj.m22() * -1.0F + proj.m32()) / (proj.m23() * -1.0F + proj.m33());
+            float ndcFar = (proj.m22() * -1000.0F + proj.m32()) / (proj.m23() * -1000.0F + proj.m33());
+            LOGGER.info(
+                "TAA probe: projection m22={} m23={} m32={}, z_ndc at 1 and 1000 blocks = {} and {} -> {}",
+                proj.m22(), proj.m23(), proj.m32(), ndcNear, ndcFar, ndcNear > ndcFar ? "reversed-Z" : "standard 0..1 depth"
+            );
+        }
         Matrix4f invView = new Matrix4f(view).invert();
         this.currentView.set(view);
         Matrix4f viewProj = this.currentViewProj.set(proj).mul(view);
@@ -2071,6 +2091,20 @@ public final class MetalShaders implements Destroyable {
      * target, with a little sharpening (upscale_fragment); the hand was drawn with the world, the HUD comes after.
      */
     void upscale(final long frame, final long source, final long target, final int width, final int height) {
+        if (TAA_PROBE && !this.taaProbeDone) {
+            this.taaProbeDone = true;
+            long scaler = MetalNative.fxTemporalCreate(
+                this.device.context(), this.mainWidth, this.mainHeight, width, height, COLOR_FORMAT, DEPTH_FORMAT, COLOR_FORMAT
+            );
+            LOGGER.info(
+                "TAA probe: MetalFX temporal scaler={} input={}x{} output={}x{} color={} depth={} motion={} windowFormat=0x{}",
+                scaler != 0L ? "OK" : "FAILED", this.mainWidth, this.mainHeight, width, height, COLOR_FORMAT, DEPTH_FORMAT,
+                MetalConst.MOTION_FORMAT, Integer.toHexString(MetalNative.textureFormat(target))
+            );
+            if (scaler != 0L) {
+                MetalNative.release(scaler);
+            }
+        }
         if (this.upscaleState == 0L) {
             this.upscaleState = this.fullscreenState("upscale_fragment", COLOR_FORMAT, UPSCALE_STATE);
         }
