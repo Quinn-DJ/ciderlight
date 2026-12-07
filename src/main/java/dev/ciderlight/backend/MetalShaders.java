@@ -107,8 +107,6 @@ public final class MetalShaders implements Destroyable {
      * takes them, and log the projection's depth convention. Rendering is not changed.
      */
     private static final boolean TAA_PROBE = Boolean.getBoolean("ciderlight.taaProbe");
-    /** -Dciderlight.taaWaving=true: let plants wave under TAA (they have motion vectors then, from the vegetation pass). */
-    private static final boolean TAA_WAVING = Boolean.getBoolean("ciderlight.taaWaving");
     private static final boolean DEBUG = Boolean.getBoolean("ciderlight.shaderDebug");
     private static final boolean VL_HISTORY = !"false".equals(System.getProperty("ciderlight.vlHistory"));
 
@@ -120,8 +118,6 @@ public final class MetalShaders implements Destroyable {
      * frame sees and the settings its pipelines were built with never differ.
      */
     private static volatile ShaderSettings committed = ShaderSettings.defaults();
-    /** TAA is on and the plants were therefore left still: said once. */
-    private static boolean taaWavingSuppressed;
 
     static void commitSettings(final ShaderSettings settings) {
         committed = settings;
@@ -132,23 +128,9 @@ public final class MetalShaders implements Destroyable {
         return committed.shaders();
     }
 
-    /**
-     * Leaves and plants sway in the wind (Waving Plants on the settings page, -Dciderlight.waving).
-     *
-     * <p>TAA turns it off for now: the motion vectors come from the depth buffer, which cannot see the wind, so waving
-     * plants would ghost (they cover most of the screen in open terrain). Remove this once the vertex motion pass
-     * writes their velocity.</p>
-     */
+    /** Leaves and plants sway in the wind (Waving Plants on the settings page, -Dciderlight.waving). */
     static boolean waving() {
-        boolean waving = committed.waving();
-        if (waving && ProjectionJitter.enabled() && !TAA_WAVING) {
-            if (!taaWavingSuppressed) {
-                taaWavingSuppressed = true;
-                LOGGER.info("Ciderlight: TAA is on, so plants stay still (their wind motion is not followed yet)");
-            }
-            return false;
-        }
-        return waving;
+        return committed.waving();
     }
 
     /** Water mirrors the scene around it (screen-space reflections); off: the sky only (-Dciderlight.waterReflections). */
@@ -433,6 +415,8 @@ public final class MetalShaders implements Destroyable {
     /** Whether the vegetation targets hold this frame's data (the cutout draw ran). */
     private boolean vegetationMotionValid;
     private boolean vegetationMotionLogged;
+    /** Scratch matrix for culling the vegetation motion draw to the blocks the wind still reaches. */
+    private final MemorySegment vegetationCull = java.lang.foreign.Arena.global().allocate(64);
     /** -Dciderlight.taaDebug=true: draw the motion vectors instead of resolving, to check them by eye. */
     private static final boolean TAA_DEBUG = Boolean.getBoolean("ciderlight.taaDebug");
     private long motionDebugState;
@@ -2249,10 +2233,6 @@ public final class MetalShaders implements Destroyable {
             }
             return;
         }
-        if (!this.vegetationMotionLogged) {
-            this.vegetationMotionLogged = true;
-            LOGGER.info("Ciderlight: vegetation motion pass drawing {} cutout sections", cutout.drawCount());
-        }
         MetalNative.profileLabel("vegetation motion");
         long enc = MetalNative.passBegin(frame, new long[]{this.vegetationMotionTexture, this.vegetationCoverageTexture}, new int[]{0, 0}, 3,
             new float[]{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F}, 0L, 0, false, 0.0, this.mainWidth, this.mainHeight);
@@ -2263,8 +2243,25 @@ public final class MetalShaders implements Destroyable {
         MetalNative.passSetVertexBuffer(enc, 1, cutout.instanceBuffer(), cutout.instanceOffset());
         MetalNative.passSetBuffer(enc, idx[0], cutout.globals(), cutout.globalsOffset(), MetalConst.STAGE_VERTEX);
         MetalNative.passSetTexture(enc, idx[5], cutout.atlas(), cutout.atlasSampler(), MetalConst.STAGE_FRAGMENT);
-        MetalNative.passDrawIndexedIndirect(enc, MetalConst.PRIM_TRIANGLES, cutout.indexType(), cutout.indexBuffer(), 0L,
-            cutout.commands(), cutout.commandsOffset(), cutout.drawCount(), 20);
+        // Only the blocks the wind still moves matter (foliage.metal fades it out by 96 blocks): cull the rest with an
+        // orthographic box around the camera, the same per-section culling the shadow passes use.
+        Vec3 cameraPos = Minecraft.getInstance().gameRenderer.mainCamera().position();
+        if (cutout.commandsAddress() != 0L && cutout.sectionsAddress() != 0L && cutout.sectionStride() > 0) {
+            // The wind has faded to half by 80 blocks (FOLIAGE_FADE_END is 96) and grass is a few pixels there: the
+            // depth vectors alone are close enough beyond this box.
+            float radius = 80.0F;
+            float scale = 1.0F / radius;
+            // Column-major: centre the section at the camera and put a radius at 1.
+            float[] m = {scale, 0, 0, 0, 0, scale, 0, 0, 0, 0, scale, 0, 0, 0, 0, 1};
+            MemorySegment.copy(m, 0, this.vegetationCull, ValueLayout.JAVA_FLOAT, 0L, 16);
+            MetalNative.passDrawSectionsCulled(enc, MetalConst.PRIM_TRIANGLES, cutout.indexType(), cutout.indexBuffer(),
+                cutout.commands(), cutout.commandsOffset(), cutout.drawCount(), 20, cutout.commandsAddress(), cutout.sectionsAddress(),
+                cutout.sectionCount(), cutout.sectionStride(), cutout.sectionPosOffset(), this.vegetationCull,
+                -cameraPos.x, -cameraPos.y, -cameraPos.z, 8.0F);
+        } else {
+            MetalNative.passDrawIndexedIndirect(enc, MetalConst.PRIM_TRIANGLES, cutout.indexType(), cutout.indexBuffer(), 0L,
+                cutout.commands(), cutout.commandsOffset(), cutout.drawCount(), 20);
+        }
         MetalNative.passEnd(enc);
         this.vegetationMotionValid = true;
     }
@@ -2331,7 +2328,9 @@ public final class MetalShaders implements Destroyable {
             this.device.context(), this.vegetationMotionLibrary, "motion_vertex", this.vegetationMotionLibrary, "motion_fragment",
             motionDescriptor(draw.shadowDescriptor()), "vegetation motion"
         );
-        LOGGER.info("Ciderlight: vegetation motion pipeline state={}", this.vegetationMotionState);
+        if (this.vegetationMotionState == 0L) {
+            LOGGER.warn("Ciderlight: could not build the vegetation motion pipeline; plants would ghost, so waving stays off under TAA");
+        }
         return this.vegetationMotionState;
     }
 
@@ -2891,6 +2890,11 @@ public final class MetalShaders implements Destroyable {
         float duskLift = 1.0F; // how much brighter than vanilla the sky light is kept around sunrise and sunset
         boolean atmosphere = usesAtmosphere();
         Vec3 cameraPos = camera.position();
+        // A jump of tens of blocks in one frame is a teleport or a dimension change: the history describes another
+        // place, and reprojecting it would smear it into the new view.
+        if (this.taa != null && this.prevCameraPos.distanceToSqr(cameraPos) > 1024.0) {
+            this.taa.resetHistory();
+        }
         if (level != null && level.dimensionType().hasSkyLight() && camera.isInitialized()) {
             float partialTick = minecraft.getDeltaTracker().getGameTimeDeltaPartialTick(false);
             EnvironmentAttributeProbe probe = camera.attributeProbe();
