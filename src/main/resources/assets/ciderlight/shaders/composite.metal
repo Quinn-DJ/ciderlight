@@ -726,10 +726,14 @@ fragment float2 motion_vector_fragment(VOut in [[stage_in]],
                                        depth2d<float> depth [[texture(0)]]) {
     constexpr sampler s(filter::nearest, address::clamp_to_edge);
     float d = depth.sample(s, in.uv);
-    float4 world = frame.invViewProj * float4(in.uv * 2.0 - 1.0, d, 1.0);
+    // Reverse-Z: the sky writes no depth (0 is the far plane, at infinity). Unprojecting that divides by zero and
+    // puts NaN in the motion vectors, which makes the resolve unstable on every sky pixel. Keep it finite and far:
+    // at that distance the reprojection is the camera's rotation alone, which is what the sky does.
+    float z = max(d, 1e-6);
+    float4 world = frame.invViewProj * float4(in.uv * 2.0 - 1.0, z, 1.0);
     world /= world.w;
     float4 prev = frame.prevViewProj * float4(world.xyz + frame.cameraDelta.xyz, 1.0);
-    if (prev.w <= 0.0) {
+    if (prev.w <= 0.0 || !isfinite(prev.x) || !isfinite(prev.y)) {
         return float2(0.0);
     }
     float2 prevUv = prev.xy / prev.w * 0.5 + 0.5;
