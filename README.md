@@ -41,6 +41,8 @@ Written for this backend, not ported from an OptiFine/Iris pack, so they only ru
 - **Clouds**: opaque, volume-shaded clouds lit by the sun's position.
 - **Water**: animated waves, refraction, depth absorption, foam, sun glint, rain ripples and screen-space reflections.
 - **Underwater**: volumetric light, absorption and caustics.
+- **Temporal antialiasing**: subpixel jitter and MetalFX's temporal scaler resolve edges and remove most of the
+  shimmer when the camera moves, at the cost of a few milliseconds of GPU (60 Hz rather than 120 Hz).
 - **Composite**: sun rays, a gentle filmic grade and vignette.
 
 Visual references: Complementary Shaders and Bliss (Chocapic13 edit). All Metal code is original.
@@ -55,6 +57,9 @@ Open **Options > Video Settings > Ciderlight...** (under the graphics preset):
   High. Turning the shaders off keeps this choice.
 - **Shadows**, **Waving Plants**, **Water Reflections**, **Water Waves**, **Ambient Occlusion**: each on by default. Shadows off also
   skips the shadow maps and light shafts, which is the biggest saving.
+- **Temporal AA**: off by default. MetalFX's temporal upscaler, with subpixel jitter, real motion vectors for the terrain
+  and waving plants, and a reactive mask for what moves without one. It costs a few milliseconds of GPU, so it is for
+  60 Hz play; switching it takes effect at once.
 - **Render Scale**: the world's resolution, Auto (the quality's own) or 50 to 100%.
 - **Lighting**: sliders for **Ambient Light** (how bright caves, night and shadows are), **Sunlight**, **Shadow
   Darkness**, **Torch Light**, **Exposure**, **Saturation** and **Explosion Light** (how much a blast lights the world),
@@ -118,6 +123,10 @@ from source; releases use that build's JAR unchanged.
 ## Known limitations
 
 - Ambient occlusion and reflections only see what is on screen.
+- Temporal AA costs about 5-6 ms of GPU at 2940x1846, so it targets 60 Hz rather than 120 Hz. It softens fast camera
+  motion a little; animated water is still reprojected with the camera's motion (no per-pixel wave velocity), and
+  entities, particles and the held item skip history instead of getting their own vectors, so they keep their edges
+  but lose the antialiasing.
 - Entities in caves can be darkened by the sun shadow test.
 - On a 16 GB Mac, a render distance of 32 with the shaders on can use up the unified memory shared by the game, the
   Metal backend and everything else: Metal command buffers then fail with "Insufficient Memory" and new chunks may stop
