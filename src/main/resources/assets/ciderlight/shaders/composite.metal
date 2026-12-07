@@ -327,7 +327,14 @@ static float4 air_sample(texture2d<float> light, texture2d<float> extinction, fl
     return float4(closest.rgb * scale, transmittance);
 }
 
-fragment float4 composite_fragment(VOut in [[stage_in]],
+// Color plus the TAA reactive mask: 1 tells MetalFX to ignore this pixel's history. Entities, particles and the held
+// item have no motion vectors (the depth reprojection only follows the camera), so reprojecting them would smear them.
+struct CompositeOut {
+    float4 color [[color(0)]];
+    float reactive [[color(1)]];
+};
+
+fragment CompositeOut composite_fragment(VOut in [[stage_in]],
                                    float4 scene [[color(0)]],
                                    constant FrameData &frame [[buffer(0)]],
                                    depth2d<float> depth [[texture(0)]],
@@ -498,7 +505,10 @@ fragment float4 composite_fragment(VOut in [[stage_in]],
 
 #ifdef MC_DEBUG_AO
     if (!isSky && frame.fogParams.w > 0.5) {
-        return float4(float3(ao_lookup(ambientOcclusion, in.uv, length(worldPos), distanceGradient, ao_scale(frame)).x), 1.0);
+        CompositeOut out;
+        out.color = float4(float3(ao_lookup(ambientOcclusion, in.uv, length(worldPos), distanceGradient, ao_scale(frame)).x), 1.0);
+        out.reactive = 0.0;
+        return out;
     }
 #endif
     color = grade(color, frame);
@@ -511,7 +521,12 @@ fragment float4 composite_fragment(VOut in [[stage_in]],
     if (frame.finalParams.x >= 0.999) {
         color += (gradient_noise(in.position.xy) - 0.5) / 255.0;
     }
-    return float4(color, 1.0);
+    CompositeOut out;
+    out.color = float4(color, 1.0);
+    // Terrain (alpha below 0.5) has motion vectors, vegetation has vertex velocity, and the sky is static; everything
+    // else - entities, particles, the held item - moves without one.
+    out.reactive = (!isSky && scene.a >= 0.5) ? 1.0 : 0.0;
+    return out;
 }
 
 // --- volumetric light pass ---

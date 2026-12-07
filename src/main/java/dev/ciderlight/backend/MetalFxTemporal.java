@@ -14,6 +14,7 @@ final class MetalFxTemporal implements AutoCloseable {
     private final MetalDeviceApi device;
     private final int colorFormat;
     private final int depthFormat;
+    private final int reactiveFormat;
 
     private long scaler;
     private int inWidth;
@@ -23,10 +24,11 @@ final class MetalFxTemporal implements AutoCloseable {
     /** The next encode must discard history (the scaler was just (re)built). */
     private boolean reset;
 
-    MetalFxTemporal(final MetalDeviceApi device, final int colorFormat, final int depthFormat) {
+    MetalFxTemporal(final MetalDeviceApi device, final int colorFormat, final int depthFormat, final int reactiveFormat) {
         this.device = device;
         this.colorFormat = colorFormat;
         this.depthFormat = depthFormat;
+        this.reactiveFormat = reactiveFormat;
     }
 
     /**
@@ -39,7 +41,7 @@ final class MetalFxTemporal implements AutoCloseable {
         }
         this.close();
         this.scaler = MetalNative.fxTemporalCreate(
-            this.device.context(), inW, inH, outW, outH, this.colorFormat, this.depthFormat, this.colorFormat, true
+            this.device.context(), inW, inH, outW, outH, this.colorFormat, this.depthFormat, this.colorFormat, true, this.reactiveFormat
         );
         this.inWidth = inW;
         this.inHeight = inH;
@@ -51,10 +53,10 @@ final class MetalFxTemporal implements AutoCloseable {
 
     /** Resolves this frame into `output` (color and depth at render scale, motion in pixels, jitter in pixels). */
     void encode(
-        final long frame, final long color, final long depth, final long motion, final long output,
+        final long frame, final long color, final long depth, final long motion, final long output, final long reactive,
         final float jitterX, final float jitterY
     ) {
-        MetalNative.fxTemporalEncode(frame, this.scaler, color, depth, motion, output, jitterX, jitterY, this.reset);
+        MetalNative.fxTemporalEncode(frame, this.scaler, color, depth, motion, output, reactive, jitterX, jitterY, this.reset);
         this.reset = false;
     }
 

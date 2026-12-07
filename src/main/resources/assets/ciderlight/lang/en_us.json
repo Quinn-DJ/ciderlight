@@ -74,5 +74,7 @@
   "ciderlight.button.applying": "Applying…",
   "key.ciderlight.toggle_shaders": "Toggle Shaders",
   "key.ciderlight.open_settings": "Ciderlight Settings",
-  "key.category.ciderlight.controls": "Ciderlight"
+  "key.category.ciderlight.controls": "Ciderlight",
+  "ciderlight.option.taa": "Temporal AA",
+  "ciderlight.tooltip.taa": "Antialiases with MetalFX's temporal upscaler: samples each frame at a slightly different spot and resolves them over time. Sharper edges and far less shimmer, at the cost of a few milliseconds of GPU (60 Hz rather than 120 Hz)."
 }

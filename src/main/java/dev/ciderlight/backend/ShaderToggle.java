@@ -15,7 +15,12 @@ public enum ShaderToggle {
     WAVING("waving", "ciderlight.option.waving", false, "ciderlight.tooltip.waving"),
     WATER_REFLECTIONS("waterReflections", "ciderlight.option.water_reflections", false, "ciderlight.tooltip.water_reflections"),
     WATER_WAVES("waterWaves", "ciderlight.option.water_waves", false, "ciderlight.tooltip.water_waves"),
-    AMBIENT_OCCLUSION("ao", "ciderlight.option.ao", true, "ciderlight.tooltip.ao");
+    AMBIENT_OCCLUSION("ao", "ciderlight.option.ao", true, "ciderlight.tooltip.ao"),
+    /**
+     * Temporal antialiasing through MetalFX (subpixel jitter + motion vectors + temporal resolve). Live, and off by
+     * default: it costs ~5-6 ms of GPU at full screen, so it is for 60 Hz play, not 120 Hz.
+     */
+    TEMPORAL_AA("taa", "ciderlight.option.taa", true, "ciderlight.tooltip.taa", false);
 
     /** The property key, both in ciderlight.properties and as -Dciderlight.KEY. */
     public final String key;
@@ -27,19 +32,27 @@ public enum ShaderToggle {
     public final boolean live;
     /** What this session runs with. */
     private volatile boolean running;
+    /** The value when nothing is saved: every effect so far defaults on. */
+    public final boolean defaultOn;
     /** Set by -Dciderlight.KEY, which wins over the settings page. */
     private final boolean forced;
     /** Staged on the settings page: the Apply button commits it (hot apply only). */
     private volatile @Nullable Boolean chosen;
 
     ShaderToggle(final String key, final String labelKey, final boolean live, final String descriptionKey) {
+        this(key, labelKey, live, descriptionKey, true);
+    }
+
+    ShaderToggle(final String key, final String labelKey, final boolean live, final String descriptionKey, final boolean defaultOn) {
         this.key = key;
         this.labelKey = labelKey;
         this.live = live;
         this.descriptionKey = descriptionKey;
+        this.defaultOn = defaultOn;
         String override = System.getProperty("ciderlight." + key);
         this.forced = override != null;
-        this.running = !"false".equals(override != null ? override : CiderlightConfig.saved(key));
+        String value = override != null ? override : CiderlightConfig.saved(key);
+        this.running = value != null ? !"false".equals(value) : defaultOn;
     }
 
     /**

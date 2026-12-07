@@ -74,5 +74,7 @@
   "ciderlight.button.applying": "应用中…",
   "key.ciderlight.toggle_shaders": "切换光影",
   "key.ciderlight.open_settings": "Ciderlight 设置",
-  "key.category.ciderlight.controls": "Ciderlight"
+  "key.category.ciderlight.controls": "Ciderlight",
+  "ciderlight.option.taa": "时间抗锯齿",
+  "ciderlight.tooltip.taa": "用 MetalFX 的时域超分做抗锯齿：每帧在亚像素上错开采样，再跨帧合成。边缘更干净、远处闪烁明显减少，代价是几毫秒 GPU（适合 60 Hz，不适合 120 Hz）。"
 }

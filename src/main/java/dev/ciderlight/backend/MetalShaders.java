@@ -425,6 +425,10 @@ public final class MetalShaders implements Destroyable {
     private long zeroCoverageTexture;
     /** Seconds since the last frame, for the wind's motion between frames (0 with the bench clock frozen). */
     private float frameTimeDelta;
+    /** R8 mask for MetalFX: 1 where the frame has no motion vectors (entities, particles, the held item). */
+    private long reactiveTexture;
+    private int reactiveWidth;
+    private int reactiveHeight;
     private float previousFrameTime;
     private long shadowHistoryState;
     /** Shadow history of what lies behind translucent terrain (the opaque depth): the ground under water and glass. */
@@ -568,7 +572,7 @@ public final class MetalShaders implements Destroyable {
         // Always, as the render scale can now be lowered while the game runs (RenderScaleSetting): no frame should pay
         // for building the upscale pipeline when it first comes up.
         this.prebuild(UPSCALE_STATE, this.fullscreen("upscale_fragment", COLOR_FORMAT, UPSCALE_STATE));
-        this.prebuild(COMPOSITE_STATE, this.fullscreen("composite_fragment", COLOR_FORMAT, COMPOSITE_STATE));
+        this.prebuild(COMPOSITE_STATE, this.fullscreen2("composite_fragment", COLOR_FORMAT, COVERAGE_FORMAT, COMPOSITE_STATE));
         this.prebuild(CLOUD_SHADOW_STATE, this::buildCloudShadowState);
         this.prebuild(CLOUD_MAP_STATE, this::buildCloudMapState);
     }
@@ -689,6 +693,15 @@ public final class MetalShaders implements Destroyable {
 
     private long fullscreenState(final String fragment, final int format, final String label) {
         return this.built(label, this.fullscreen(fragment, format, label));
+    }
+
+    /** As {@link #fullscreen}, with a second single-channel target (the composite writes its TAA reactive mask there). */
+    private java.util.function.LongSupplier fullscreen2(final String fragment, final int format, final int format2, final String label) {
+        return () -> {
+            long library = this.compositeLibrary();
+            int[] desc = {0, 0, 2, format, 15, 0, 0, 0, 0, 0, 0, 0, format2, 1, 0, 0, 0, 0, 0, 0, 0, -1, MetalConst.PRIM_TRIANGLES};
+            return MetalNative.pipelineCreate(this.device.context(), library, "composite_vertex", library, fragment, desc, label);
+        };
     }
 
     private long buildVolumetricState() {
@@ -2144,7 +2157,7 @@ public final class MetalShaders implements Destroyable {
             return;
         }
         if (this.taa == null) {
-            this.taa = new MetalFxTemporal(this.device, COLOR_FORMAT, DEPTH_FORMAT);
+            this.taa = new MetalFxTemporal(this.device, COLOR_FORMAT, DEPTH_FORMAT, COVERAGE_FORMAT);
         }
         if (!this.taa.ensure(this.mainWidth, this.mainHeight, width, height)) {
             this.taaUnavailable = true;
@@ -2165,7 +2178,8 @@ public final class MetalShaders implements Destroyable {
             MetalNative.passEnd(enc);
             return;
         }
-        this.taa.encode(frame, source, this.mainDepth, this.motionTexture, target, ProjectionJitter.pixelX(), ProjectionJitter.pixelY());
+        this.taa.encode(frame, source, this.mainDepth, this.motionTexture, target, this.reactiveTexture,
+            ProjectionJitter.pixelX(), ProjectionJitter.pixelY());
     }
 
     /** A render-scale RG16Float target for this frame's motion vectors, rebuilt when the render scale changes. */
@@ -2247,9 +2261,9 @@ public final class MetalShaders implements Destroyable {
         // orthographic box around the camera, the same per-section culling the shadow passes use.
         Vec3 cameraPos = Minecraft.getInstance().gameRenderer.mainCamera().position();
         if (cutout.commandsAddress() != 0L && cutout.sectionsAddress() != 0L && cutout.sectionStride() > 0) {
-            // The wind has faded to half by 80 blocks (FOLIAGE_FADE_END is 96) and grass is a few pixels there: the
-            // depth vectors alone are close enough beyond this box.
-            float radius = 80.0F;
+            // The wind only just starts to fade at 64 blocks (FOLIAGE_FADE_END is 96), and grass is a few pixels wide
+            // out there: beyond this box the depth vectors alone are close enough.
+            float radius = 64.0F;
             float scale = 1.0F / radius;
             // Column-major: centre the section at the camera and put a radius at 1.
             float[] m = {scale, 0, 0, 0, 0, scale, 0, 0, 0, 0, scale, 0, 0, 0, 0, 1};
@@ -2293,6 +2307,25 @@ public final class MetalShaders implements Destroyable {
     }
 
     /** 1x1 RG16Float + R8 targets holding zero, for frames where the vegetation pass did not run. */
+    /** The composite's reactive-mask target (R8, render scale), rebuilt when the render scale changes. */
+    private void ensureReactiveTarget() {
+        if (this.reactiveTexture != 0L && this.reactiveWidth == this.mainWidth && this.reactiveHeight == this.mainHeight) {
+            return;
+        }
+        if (this.reactiveTexture != 0L) {
+            MetalNative.release(this.reactiveTexture);
+            this.reactiveTexture = 0L;
+        }
+        this.reactiveTexture = MetalNative.textureCreate(
+            this.device.context(), COVERAGE_FORMAT, this.mainWidth, this.mainHeight, 1, 1, 4 | 8
+        );
+        this.reactiveWidth = this.mainWidth;
+        this.reactiveHeight = this.mainHeight;
+        if (this.reactiveTexture == 0L) {
+            throw new IllegalStateException("Ciderlight: could not create the TAA reactive mask");
+        }
+    }
+
     private void ensureZeroTargets(final long frame) {
         if (this.zeroMotionTexture != 0L) {
             return;
@@ -2368,7 +2401,7 @@ public final class MetalShaders implements Destroyable {
         if (TAA_PROBE && !this.taaProbeDone) {
             this.taaProbeDone = true;
             long scaler = MetalNative.fxTemporalCreate(
-                this.device.context(), this.mainWidth, this.mainHeight, width, height, COLOR_FORMAT, DEPTH_FORMAT, COLOR_FORMAT, true
+                this.device.context(), this.mainWidth, this.mainHeight, width, height, COLOR_FORMAT, DEPTH_FORMAT, COLOR_FORMAT, true, COVERAGE_FORMAT
             );
             LOGGER.info(
                 "TAA probe: MetalFX temporal scaler={} input={}x{} output={}x{} color={} depth={} motion={} windowFormat=0x{}",
@@ -2392,11 +2425,13 @@ public final class MetalShaders implements Destroyable {
     }
 
     private void composite(final long frame) {
+        this.ensureReactiveTarget();
         if (this.compositeState == 0L) {
-            this.compositeState = this.fullscreenState("composite_fragment", COLOR_FORMAT, COMPOSITE_STATE);
+            this.compositeState = this.built(COMPOSITE_STATE, this.fullscreen2("composite_fragment", COLOR_FORMAT, COVERAGE_FORMAT, COMPOSITE_STATE));
         }
         MetalNative.profileLabel("composite");
-        long enc = MetalNative.passBegin(frame, new long[]{this.mainColor}, new int[]{0}, 0, new float[4], 0L, 0, false, 0.0, this.mainWidth, this.mainHeight);
+        long enc = MetalNative.passBegin(frame, new long[]{this.mainColor, this.reactiveTexture}, new int[]{0, 0}, 0, new float[4], 0L, 0, false, 0.0,
+            this.mainWidth, this.mainHeight);
         MetalNative.passSetPipeline(enc, this.compositeState, 0L, false, false, 0.0F, 0.0F);
         MetalNative.passSetBytes(enc, 0, this.sampleFrame, FRAME_BYTES, BOTH);
         MetalNative.passSetTexture(enc, 0, this.mainDepth, 0L, MetalConst.STAGE_FRAGMENT);
@@ -3320,7 +3355,7 @@ public final class MetalShaders implements Destroyable {
             this.translucentShadowHistoryTextures[0], this.translucentShadowHistoryTextures[1],
             this.foliageBuffer, this.emissiveBuffer, this.cloudMapTexture, this.frameConstantsTexture, this.lightningShadowTexture, this.handSpriteBuffer, this.airNoiseTexture,
             this.aoRawTexture, this.aoTextures[0], this.aoTextures[1], this.motionTexture, this.vegetationMotionTexture,
-            this.vegetationCoverageTexture, this.zeroMotionTexture, this.zeroCoverageTexture));
+            this.vegetationCoverageTexture, this.zeroMotionTexture, this.zeroCoverageTexture, this.reactiveTexture));
         for (long handle : handles) {
             if (handle != 0L) {
                 MetalNative.release(handle);

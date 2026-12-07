@@ -14,7 +14,6 @@ import org.slf4j.Logger;
  */
 public final class ProjectionJitter {
     private static final Logger LOGGER = LogUtils.getLogger();
-    private static final boolean ENABLED = Boolean.getBoolean("ciderlight.taa");
     /**
      * One full period of the Halton (2,3) sequence, in pixels relative to the pixel centre: it covers the pixel evenly
      * with no repeated offset, which is what makes the accumulation converge.
@@ -48,8 +47,9 @@ public final class ProjectionJitter {
         return pixelY;
     }
 
+    /** Whether TAA runs: the Temporal AA setting (ShaderToggle), which -Dciderlight.taa overrides. */
     public static boolean enabled() {
-        return ENABLED;
+        return ShaderToggle.TEMPORAL_AA.enabled();
     }
 
     /**
@@ -57,7 +57,7 @@ public final class ProjectionJitter {
      * known yet). Called once per frame, from GameRenderer.renderLevel.
      */
     public static Matrix4f apply(final Matrix4f projection) {
-        if (!ENABLED || width <= 0 || height <= 0) {
+        if (!enabled() || width <= 0 || height <= 0) {
             return projection;
         }
         int n = index++ % PERIOD + 1;
