@@ -723,8 +723,13 @@ fragment float4 upscale_fragment(VOut in [[stage_in]], texture2d<float> source [
 // frame's camera-relative space, the same way the AO history reprojects.
 fragment float2 motion_vector_fragment(VOut in [[stage_in]],
                                        constant FrameData &frame [[buffer(0)]],
-                                       depth2d<float> depth [[texture(0)]]) {
+                                       depth2d<float> depth [[texture(0)]],
+                                       texture2d<float> vegetationMotion [[texture(1)]],
+                                       texture2d<float> vegetationCoverage [[texture(2)]]) {
     constexpr sampler s(filter::nearest, address::clamp_to_edge);
+    if (vegetationCoverage.sample(s, in.uv).r > 0.5) {
+        return vegetationMotion.sample(s, in.uv).rg;
+    }
     float d = depth.sample(s, in.uv);
     // Reverse-Z: the sky writes no depth (0 is the far plane, at infinity). Unprojecting that divides by zero and
     // puts NaN in the motion vectors, which makes the resolve unstable on every sky pixel. Keep it finite and far:
@@ -740,4 +745,13 @@ fragment float2 motion_vector_fragment(VOut in [[stage_in]],
     // uv is y up (see VOut); MetalFX wants y down, so the vertical difference changes sign.
     float2 delta = prevUv - in.uv;
     return float2(delta.x * depth.get_width(), -delta.y * depth.get_height());
+}
+
+
+// Debug view of the motion vectors (-Dciderlight.taaDebug=true): |x| in red, |y| in green, eight pixels full scale.
+// Vegetation should be faint (a few pixels) with the camera still, and the ground/sky black.
+fragment float4 motion_debug_fragment(VOut in [[stage_in]], texture2d<float> motion [[texture(0)]]) {
+    constexpr sampler s(filter::nearest, address::clamp_to_edge);
+    float2 mv = motion.sample(s, in.uv).rg;
+    return float4(saturate(abs(mv) / 8.0), 0.0, 1.0);
 }

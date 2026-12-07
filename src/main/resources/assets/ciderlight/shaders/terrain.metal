@@ -121,11 +121,16 @@ static float3 camera_relative(VertexIn in, constant Globals &g) {
 }
 
 // Camera-relative position including the wind sway of leaves and plants (identical in the main and shadow passes).
+static float3 swayed_position_at(VertexIn in, constant Globals &g, constant FrameData &frame, uint vertexId, uint baseVertex,
+                                 const device uchar *raw, const device uchar *foliage, float time) {
+    float3 pos = camera_relative(in, g);
+    return pos + foliage_offset_at(in.ChunkPosition, in.Position, length(pos), in.UV0, float(in.UV2.y), vertexId, baseVertex, raw,
+                                   foliage, frame, time);
+}
+
 static float3 swayed_position(VertexIn in, constant Globals &g, constant FrameData &frame, uint vertexId, uint baseVertex,
                               const device uchar *raw, const device uchar *foliage) {
-    float3 pos = camera_relative(in, g);
-    return pos + foliage_offset(in.ChunkPosition, in.Position, length(pos), in.UV0, float(in.UV2.y), vertexId, baseVertex, raw,
-                                foliage, frame);
+    return swayed_position_at(in, g, frame, vertexId, baseVertex, raw, foliage, frame.params.x);
 }
 
 vertex VertexOut terrain_vertex(VertexIn in [[stage_in]],
@@ -680,4 +685,61 @@ fragment float4 shadow_fragment_translucent(ShadowOut in [[stage_in]],
     float3 transmission = material_transmission(albedo, in.color, water);
     // RGB multiplies transmission; MIN blending in alpha records the first translucent surface.
     return float4(transmission, in.position.z);
+}
+
+
+// --- vegetation motion pass (TAA) ---
+// Cutout terrain is drawn a second time into a small motion target: every waving vertex reports where it was one
+// frame ago, in render-scale pixels, which the depth-based motion vectors cannot see (the wind moves the geometry,
+// not the camera). Non-waving cutout pixels report coverage 0 and the resolve falls back to the depth vectors.
+
+struct MotionOut {
+    float4 position [[position]];
+    float2 uv0;
+    float2 motion;   // pixels, y down, from this vertex's position last frame
+    float coverage;  // 1 for waving foliage
+};
+
+vertex MotionOut motion_vertex(VertexIn in [[stage_in]],
+                               constant Globals &globals [[buffer(IDX_GLOBALS)]],
+                               constant FrameData &frame [[buffer(IDX_FRAME)]],
+                               const device uchar *rawVertices [[buffer(IDX_RAW_VERTICES)]],
+                               const device uchar *foliage [[buffer(IDX_FOLIAGE)]],
+                               uint vertexId [[vertex_id]],
+                               uint baseVertex [[base_vertex]]) {
+    float3 now = swayed_position(in, globals, frame, vertexId, baseVertex, rawVertices, foliage);
+    float3 before = swayed_position_at(in, globals, frame, vertexId, baseVertex, rawVertices, foliage,
+                                       frame.params.x - frame.finalParams.w);
+    MotionOut out;
+    float4 cur = frame.viewProj * float4(now, 1.0);
+    float4 prev = frame.prevViewProj * float4(before + frame.cameraDelta.xyz, 1.0);
+    out.position = cur;
+    out.uv0 = in.UV0;
+    out.motion = float2(0.0);
+    if (cur.w > 0.0 && prev.w > 0.0) {
+        float2 curUv = cur.xy / cur.w * 0.5 + 0.5;
+        float2 prevUv = prev.xy / prev.w * 0.5 + 0.5;
+        float2 size = float2(frame.finalParams.y, frame.finalParams.z);
+        // uv is y up; MetalFX wants pixels, y down.
+        out.motion = float2((prevUv.x - curUv.x) * size.x, (curUv.y - prevUv.y) * size.y);
+    }
+    out.coverage = foliage_vertex_kind(in.UV0, vertexId, baseVertex, rawVertices, foliage) != FOLIAGE_NONE ? 1.0 : 0.0;
+    return out;
+}
+
+struct MotionFragOut {
+    float2 motion [[color(0)]];
+    float coverage [[color(1)]];
+};
+
+fragment MotionFragOut motion_fragment(MotionOut in [[stage_in]],
+                                       texture2d<float> atlas [[texture(IDX_ATLAS)]],
+                                       sampler atlasSampler [[sampler(IDX_ATLAS)]]) {
+    if (atlas.sample(atlasSampler, in.uv0, level(0)).a < 0.5) {
+        discard_fragment();
+    }
+    MotionFragOut out;
+    out.motion = in.motion;
+    out.coverage = in.coverage;
+    return out;
 }

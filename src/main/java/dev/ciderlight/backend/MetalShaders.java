@@ -107,6 +107,8 @@ public final class MetalShaders implements Destroyable {
      * takes them, and log the projection's depth convention. Rendering is not changed.
      */
     private static final boolean TAA_PROBE = Boolean.getBoolean("ciderlight.taaProbe");
+    /** -Dciderlight.taaWaving=true: let plants wave under TAA (they have motion vectors then, from the vegetation pass). */
+    private static final boolean TAA_WAVING = Boolean.getBoolean("ciderlight.taaWaving");
     private static final boolean DEBUG = Boolean.getBoolean("ciderlight.shaderDebug");
     private static final boolean VL_HISTORY = !"false".equals(System.getProperty("ciderlight.vlHistory"));
 
@@ -139,7 +141,7 @@ public final class MetalShaders implements Destroyable {
      */
     static boolean waving() {
         boolean waving = committed.waving();
-        if (waving && ProjectionJitter.enabled()) {
+        if (waving && ProjectionJitter.enabled() && !TAA_WAVING) {
             if (!taaWavingSuppressed) {
                 taaWavingSuppressed = true;
                 LOGGER.info("Ciderlight: TAA is on, so plants stay still (their wind motion is not followed yet)");
@@ -271,6 +273,8 @@ public final class MetalShaders implements Destroyable {
     private static final int EXTINCTION_FORMAT = MetalConst.format(GpuFormat.R16_FLOAT);
     private static final int AO_FORMAT = MetalConst.format(GpuFormat.RGBA16_FLOAT);
     private static final int CLOUD_MAP_FORMAT = MetalConst.format(GpuFormat.R8_UNORM);
+    /** Vegetation motion coverage (R8): 1 where the cutout terrain is waving foliage. */
+    private static final int COVERAGE_FORMAT = MetalConst.format(GpuFormat.R8_UNORM);
     private static final int BOTH = MetalConst.STAGE_VERTEX | MetalConst.STAGE_FRAGMENT;
 
     /** Set while the sun or moon casts shadows; read when Minecraft collects the chunk sections to draw. */
@@ -419,6 +423,25 @@ public final class MetalShaders implements Destroyable {
     private MetalFxTemporal taa;
     /** MetalFX refused our formats once: keep using the bilinear upscale instead of retrying every frame. */
     private boolean taaUnavailable;
+    /** Vegetation motion (TAA): RG16Float pixels + R8 coverage for the cutout terrain, and the pipeline drawing them. */
+    private long vegetationMotionTexture;
+    private long vegetationCoverageTexture;
+    private int vegetationWidth;
+    private int vegetationHeight;
+    private long vegetationMotionState;
+    private long vegetationMotionLibrary;
+    /** Whether the vegetation targets hold this frame's data (the cutout draw ran). */
+    private boolean vegetationMotionValid;
+    private boolean vegetationMotionLogged;
+    /** -Dciderlight.taaDebug=true: draw the motion vectors instead of resolving, to check them by eye. */
+    private static final boolean TAA_DEBUG = Boolean.getBoolean("ciderlight.taaDebug");
+    private long motionDebugState;
+    /** 1x1 zero targets, bound when the vegetation pass did not run so the resolve sees coverage 0. */
+    private long zeroMotionTexture;
+    private long zeroCoverageTexture;
+    /** Seconds since the last frame, for the wind's motion between frames (0 with the bench clock frozen). */
+    private float frameTimeDelta;
+    private float previousFrameTime;
     private long shadowHistoryState;
     /** Shadow history of what lies behind translucent terrain (the opaque depth): the ground under water and glass. */
     private final long[] shadowHistoryTextures = new long[2];
@@ -1236,6 +1259,7 @@ public final class MetalShaders implements Destroyable {
         }
         TerrainDraw camera = this.terrainDraws.getFirst();
         Matrix4f viewProj = this.currentViewProj;
+        this.renderVegetationMotion(frame);
         // Vanilla's fog colour (std140 offset 0) and render-distance fog end (offset 28) drive the haze in the composite pass.
         for (int i = 0; i < 4; i++) {
             this.sampleFrame.set(ValueLayout.JAVA_FLOAT, 320 + i * 4, MemoryUtil.memGetFloat(camera.fogContents() + i * 4L));
@@ -2146,6 +2170,17 @@ public final class MetalShaders implements Destroyable {
         }
         this.ensureMotionTexture();
         this.renderMotionVectors(frame);
+        if (TAA_DEBUG) {
+            if (this.motionDebugState == 0L) {
+                this.motionDebugState = this.fullscreenState("motion_debug_fragment", COLOR_FORMAT, "motion debug");
+            }
+            long enc = MetalNative.passBeginOverwrite(frame, new long[]{target}, width, height);
+            MetalNative.passSetPipeline(enc, this.motionDebugState, 0L, false, false, 0.0F, 0.0F);
+            MetalNative.passSetTexture(enc, 0, this.motionTexture, 0L, MetalConst.STAGE_FRAGMENT);
+            MetalNative.passDraw(enc, MetalConst.PRIM_TRIANGLES, 0, 3, 1, 0);
+            MetalNative.passEnd(enc);
+            return;
+        }
         this.taa.encode(frame, source, this.mainDepth, this.motionTexture, target, ProjectionJitter.pixelX(), ProjectionJitter.pixelY());
     }
 
@@ -2172,13 +2207,162 @@ public final class MetalShaders implements Destroyable {
         if (this.motionState == 0L) {
             this.motionState = this.fullscreenState("motion_vector_fragment", MetalConst.MOTION_FORMAT, "motion vectors");
         }
+        this.ensureZeroTargets(frame);
         MetalNative.profileLabel("motion vectors");
         long enc = MetalNative.passBeginOverwrite(frame, new long[]{this.motionTexture}, this.mainWidth, this.mainHeight);
         MetalNative.passSetPipeline(enc, this.motionState, 0L, false, false, 0.0F, 0.0F);
         MetalNative.passSetBytes(enc, 0, this.sampleFrame, FRAME_BYTES, BOTH);
         MetalNative.passSetTexture(enc, 0, this.mainDepth, 0L, MetalConst.STAGE_FRAGMENT);
+        MetalNative.passSetTexture(enc, 1, this.vegetationMotionValid ? this.vegetationMotionTexture : this.zeroMotionTexture, 0L, MetalConst.STAGE_FRAGMENT);
+        MetalNative.passSetTexture(enc, 2, this.vegetationMotionValid ? this.vegetationCoverageTexture : this.zeroCoverageTexture, 0L, MetalConst.STAGE_FRAGMENT);
         MetalNative.passDraw(enc, MetalConst.PRIM_TRIANGLES, 0, 3, 1, 0);
         MetalNative.passEnd(enc);
+    }
+
+    /**
+     * Draws the cutout terrain a second time into the vegetation motion target (-Dciderlight.taa): each waving vertex
+     * reports where it was one frame ago, which the depth-based motion vectors cannot see. Skips the draw (leaving the
+     * target invalid, so the resolve falls back to depth) when TAA or waving is off.
+     */
+    private void renderVegetationMotion(final long frame) {
+        this.vegetationMotionValid = false;
+        if (!ProjectionJitter.enabled() || !waving() || this.mainWidth <= 0 || this.mainHeight <= 0) {
+            return;
+        }
+        TerrainDraw cutout = null;
+        for (TerrainDraw draw : this.terrainDraws) {
+            if (draw.kind() == PipelineFlags.KIND_CUTOUT) {
+                cutout = draw;
+                break;
+            }
+        }
+        if (cutout == null) {
+            return;
+        }
+        this.ensureVegetationTargets(frame);
+        long state = this.vegetationMotionState(cutout);
+        int[] idx = this.uniformIndices;
+        if (state == 0L || idx == null) {
+            if (!this.vegetationMotionLogged) {
+                this.vegetationMotionLogged = true;
+                LOGGER.warn("Ciderlight: vegetation motion pass skipped (state={}, indices={})", state, idx != null);
+            }
+            return;
+        }
+        if (!this.vegetationMotionLogged) {
+            this.vegetationMotionLogged = true;
+            LOGGER.info("Ciderlight: vegetation motion pass drawing {} cutout sections", cutout.drawCount());
+        }
+        MetalNative.profileLabel("vegetation motion");
+        long enc = MetalNative.passBegin(frame, new long[]{this.vegetationMotionTexture, this.vegetationCoverageTexture}, new int[]{0, 0}, 3,
+            new float[]{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F}, 0L, 0, false, 0.0, this.mainWidth, this.mainHeight);
+        MetalNative.passSetPipeline(enc, state, 0L, false, false, 0.0F, 0.0F);
+        MetalNative.passSetBytes(enc, FRAME_INDEX, this.sampleFrame, FRAME_BYTES, MetalConst.STAGE_VERTEX);
+        MetalNative.passSetBuffer(enc, FOLIAGE_INDEX, this.foliageBuffer(), 0L, MetalConst.STAGE_VERTEX);
+        MetalNative.passSetVertexBuffer(enc, 0, cutout.vertexBuffer(), cutout.vertexOffset());
+        MetalNative.passSetVertexBuffer(enc, 1, cutout.instanceBuffer(), cutout.instanceOffset());
+        MetalNative.passSetBuffer(enc, idx[0], cutout.globals(), cutout.globalsOffset(), MetalConst.STAGE_VERTEX);
+        MetalNative.passSetTexture(enc, idx[5], cutout.atlas(), cutout.atlasSampler(), MetalConst.STAGE_FRAGMENT);
+        MetalNative.passDrawIndexedIndirect(enc, MetalConst.PRIM_TRIANGLES, cutout.indexType(), cutout.indexBuffer(), 0L,
+            cutout.commands(), cutout.commandsOffset(), cutout.drawCount(), 20);
+        MetalNative.passEnd(enc);
+        this.vegetationMotionValid = true;
+    }
+
+    private void ensureVegetationTargets(final long frame) {
+        if (this.vegetationMotionTexture != 0L && this.vegetationWidth == this.mainWidth && this.vegetationHeight == this.mainHeight) {
+            return;
+        }
+        if (this.vegetationMotionTexture != 0L) {
+            MetalNative.release(this.vegetationMotionTexture);
+            this.vegetationMotionTexture = 0L;
+        }
+        if (this.vegetationCoverageTexture != 0L) {
+            MetalNative.release(this.vegetationCoverageTexture);
+            this.vegetationCoverageTexture = 0L;
+        }
+        this.vegetationMotionTexture = MetalNative.textureCreate(
+            this.device.context(), MetalConst.MOTION_FORMAT, this.mainWidth, this.mainHeight, 1, 1, 4 | 8
+        );
+        this.vegetationCoverageTexture = MetalNative.textureCreate(
+            this.device.context(), COVERAGE_FORMAT, this.mainWidth, this.mainHeight, 1, 1, 4 | 8
+        );
+        this.vegetationWidth = this.mainWidth;
+        this.vegetationHeight = this.mainHeight;
+        this.vegetationMotionValid = false;
+        if (this.vegetationMotionTexture == 0L || this.vegetationCoverageTexture == 0L) {
+            throw new IllegalStateException("Ciderlight: could not create the vegetation motion targets");
+        }
+    }
+
+    /** 1x1 RG16Float + R8 targets holding zero, for frames where the vegetation pass did not run. */
+    private void ensureZeroTargets(final long frame) {
+        if (this.zeroMotionTexture != 0L) {
+            return;
+        }
+        this.zeroMotionTexture = MetalNative.textureCreate(this.device.context(), MetalConst.MOTION_FORMAT, 1, 1, 1, 1, 4 | 8);
+        this.zeroCoverageTexture = MetalNative.textureCreate(this.device.context(), COVERAGE_FORMAT, 1, 1, 1, 1, 4 | 8);
+        long enc = MetalNative.passBegin(frame, new long[]{this.zeroMotionTexture, this.zeroCoverageTexture}, new int[]{0, 0}, 3,
+            new float[]{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F}, 0L, 0, false, 0.0, 1, 1);
+        MetalNative.passEnd(enc);
+    }
+
+    /**
+     * The pipeline for the vegetation motion pass: the cutout terrain's vertex layout, our two color targets and no
+     * depth. Built from the shadow descriptor the core captures for the same draw (vertex layout + depth only).
+     */
+    private long vegetationMotionState(final TerrainDraw draw) {
+        if (this.vegetationMotionState != 0L) {
+            return this.vegetationMotionState;
+        }
+        int[] idx;
+        String layout;
+        synchronized (this) {
+            idx = this.uniformIndices;
+            layout = this.vertexLayout;
+        }
+        if (idx == null || layout.isEmpty()) {
+            return 0L;
+        }
+        this.vegetationMotionLibrary = MetalNative.libraryCreate(
+            this.device.context(), layout + header(idx, PipelineFlags.KIND_SOLID) + this.terrainSource
+        );
+        this.vegetationMotionState = MetalNative.pipelineCreate(
+            this.device.context(), this.vegetationMotionLibrary, "motion_vertex", this.vegetationMotionLibrary, "motion_fragment",
+            motionDescriptor(draw.shadowDescriptor()), "vegetation motion"
+        );
+        LOGGER.info("Ciderlight: vegetation motion pipeline state={}", this.vegetationMotionState);
+        return this.vegetationMotionState;
+    }
+
+    /** The shadow descriptor's vertex layout, with a motion target and a coverage target instead of depth. */
+    private static int[] motionDescriptor(final int[] shadow) {
+        int i = 0;
+        i += shadow[i] * 3 + 1; // vertex buffers
+        i += shadow[i] * 4 + 1; // attributes
+        int prefix = i;          // the color target count
+        int colors = shadow[i++];
+        i += colors * 9;
+        int primitive = shadow[i + 1];
+        int[] d = new int[prefix + 2 + 2 * 9 + 2];
+        System.arraycopy(shadow, 0, d, 0, prefix);
+        int p = prefix;
+        d[p++] = 2;
+        d[p++] = MetalConst.MOTION_FORMAT;
+        d[p++] = 0xF; // write all of motion
+        d[p++] = 0;
+        for (int k = 0; k < 6; k++) {
+            d[p++] = 0;
+        }
+        d[p++] = COVERAGE_FORMAT;
+        d[p++] = 0x1; // red only
+        d[p++] = 0;
+        for (int k = 0; k < 6; k++) {
+            d[p++] = 0;
+        }
+        d[p++] = -1; // no depth attachment
+        d[p] = primitive;
+        return d;
     }
 
     private void bilinearUpscale(final long frame, final long source, final long target, final int width, final int height) {
@@ -2688,6 +2872,10 @@ public final class MetalShaders implements Destroyable {
     }
 
     private void updateFrameData() {
+        float frameNow = BENCH_CLOCK >= 0.0F ? BENCH_CLOCK : (float)(System.nanoTime() % 3_600_000_000_000L) / 1e9F;
+        this.frameTimeDelta = BENCH_CLOCK >= 0.0F || this.previousFrameTime <= 0.0F
+            ? 0.0F : Math.clamp(frameNow - this.previousFrameTime, 0.0F, 0.1F);
+        this.previousFrameTime = frameNow;
         Minecraft minecraft = Minecraft.getInstance();
         ClientLevel level = minecraft.level;
         Camera camera = minecraft.gameRenderer.mainCamera();
@@ -2908,6 +3096,10 @@ public final class MetalShaders implements Destroyable {
             seg.set(ValueLayout.JAVA_FLOAT, LIGHT_TUNING_OFFSET + 12, LightSetting.SATURATION.scale());
             seg.set(ValueLayout.JAVA_FLOAT, LIGHT_SHADOW_OFFSET, LightSetting.SHADOW_DARKNESS.scale());
             seg.set(ValueLayout.JAVA_FLOAT, FINAL_PARAMS_OFFSET, this.renderScale());
+            // The vegetation motion pass projects last frame's vertex positions: it needs the render-scale size and dt.
+            seg.set(ValueLayout.JAVA_FLOAT, FINAL_PARAMS_OFFSET + 4, this.mainWidth);
+            seg.set(ValueLayout.JAVA_FLOAT, FINAL_PARAMS_OFFSET + 8, this.mainHeight);
+            seg.set(ValueLayout.JAVA_FLOAT, FINAL_PARAMS_OFFSET + 12, this.frameTimeDelta);
             // The Fog sliders are applied by the shaders where the air is marched, so only the four scales travel.
             seg.set(ValueLayout.JAVA_FLOAT, FOG_TUNING_OFFSET, FogSetting.DENSITY.scale());
             seg.set(ValueLayout.JAVA_FLOAT, FOG_TUNING_OFFSET + 4, FogSetting.SHAFTS.scale());
@@ -3106,6 +3298,14 @@ public final class MetalShaders implements Destroyable {
             this.taa.close();
             this.taa = null;
         }
+        if (this.vegetationMotionState != 0L) {
+            MetalNative.release(this.vegetationMotionState);
+            this.vegetationMotionState = 0L;
+        }
+        if (this.vegetationMotionLibrary != 0L) {
+            MetalNative.release(this.vegetationMotionLibrary);
+            this.vegetationMotionLibrary = 0L;
+        }
         // Libraries and pipeline states belong to the registry (built); the fields only cache them.
         for (java.util.concurrent.CompletableFuture<Long> build : this.built.values()) {
             Prebuild.releaseWhenDone(build, 0L);
@@ -3115,7 +3315,8 @@ public final class MetalShaders implements Destroyable {
             this.volumetricTextures[0], this.volumetricTextures[1], this.shadowColorTexture, this.shadowHistoryTextures[0], this.shadowHistoryTextures[1],
             this.translucentShadowHistoryTextures[0], this.translucentShadowHistoryTextures[1],
             this.foliageBuffer, this.emissiveBuffer, this.cloudMapTexture, this.frameConstantsTexture, this.lightningShadowTexture, this.handSpriteBuffer, this.airNoiseTexture,
-            this.aoRawTexture, this.aoTextures[0], this.aoTextures[1], this.motionTexture));
+            this.aoRawTexture, this.aoTextures[0], this.aoTextures[1], this.motionTexture, this.vegetationMotionTexture,
+            this.vegetationCoverageTexture, this.zeroMotionTexture, this.zeroCoverageTexture));
         for (long handle : handles) {
             if (handle != 0L) {
                 MetalNative.release(handle);

@@ -63,8 +63,9 @@ static float3 wind_field(float3 p, float t, float rain) {
 
 // Displacement of this vertex in blocks. chunkPos + localPos is its absolute world position, cameraDistance its
 // distance from the camera; skyLight is UV2.y (0..240).
-static float3 foliage_offset(int3 chunkPos, float3 localPos, float cameraDistance, float2 uv, float skyLight, uint vertexId,
-                             uint baseVertex, const device uchar *raw, const device uchar *map, constant FrameData &frame) {
+static float3 foliage_offset_at(int3 chunkPos, float3 localPos, float cameraDistance, float2 uv, float skyLight, uint vertexId,
+                                uint baseVertex, const device uchar *raw, const device uchar *map, constant FrameData &frame,
+                                float time) {
 #if defined(MC_VERTEX_STRIDE) && defined(MC_UV_OFFSET) && defined(MC_POS_OFFSET)
     if (cameraDistance >= FOLIAGE_FADE_END) {
         return float3(0.0);
@@ -82,7 +83,7 @@ static float3 foliage_offset(int3 chunkPos, float3 localPos, float cameraDistanc
     // (petals, lily pads) stay put.
     float rise = saturate(localPos.y - oppositeY);
     float3 absPos = float3(chunkPos) + localPos;
-    float3 w = wind_field(absPos, frame.params.x, frame.params.y);
+    float3 w = wind_field(absPos, time, frame.params.y);
     // No wind deep underground (lush caves); fades in over the first few sky light levels.
     float open = saturate(skyLight / 64.0);
     float3 offset;
@@ -97,6 +98,23 @@ static float3 foliage_offset(int3 chunkPos, float3 localPos, float cameraDistanc
     return offset * (open * (1.0 - smoothstep(FOLIAGE_FADE_START, FOLIAGE_FADE_END, cameraDistance)));
 #else
     return float3(0.0);
+#endif
+}
+
+static float3 foliage_offset(int3 chunkPos, float3 localPos, float cameraDistance, float2 uv, float skyLight, uint vertexId,
+                             uint baseVertex, const device uchar *raw, const device uchar *map, constant FrameData &frame) {
+    return foliage_offset_at(chunkPos, localPos, cameraDistance, uv, skyLight, vertexId, baseVertex, raw, map, frame, frame.params.x);
+}
+
+// The foliage kind of this vertex's quad, found the same way foliage_offset does (the diagonal vertex's UV gives the
+// sprite the quad belongs to). FOLIAGE_NONE when it does not wave, or when the layout is not the expected one.
+static int foliage_vertex_kind(float2 uv, uint vertexId, uint baseVertex, const device uchar *raw, const device uchar *map) {
+#if defined(MC_VERTEX_STRIDE) && defined(MC_UV_OFFSET)
+    uint opposite = baseVertex + ((vertexId - baseVertex) ^ 2u);
+    float2 oppositeUV = float2(*(const device packed_float2 *)(raw + opposite * MC_VERTEX_STRIDE + MC_UV_OFFSET));
+    return foliage_kind(map, (uv + oppositeUV) * 0.5);
+#else
+    return FOLIAGE_NONE;
 #endif
 }
 
