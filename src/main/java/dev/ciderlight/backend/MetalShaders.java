@@ -395,6 +395,14 @@ public final class MetalShaders implements Destroyable {
     private long shadowDepthState;
     private long compositeState;
     private long upscaleState;
+    /** TAA (MetalFX temporal, -Dciderlight.taa): the motion vector target and pipeline, and the scaler itself. */
+    private long motionTexture;
+    private long motionState;
+    private int motionWidth;
+    private int motionHeight;
+    private MetalFxTemporal taa;
+    /** MetalFX refused our formats once: keep using the bilinear upscale instead of retrying every frame. */
+    private boolean taaUnavailable;
     private long shadowHistoryState;
     /** Shadow history of what lies behind translucent terrain (the opaque depth): the ground under water and glass. */
     private final long[] shadowHistoryTextures = new long[2];
@@ -1876,6 +1884,9 @@ public final class MetalShaders implements Destroyable {
     private void invalidateHistory() {
         this.shadowHistoryValid = false;
         this.volumetricHistory = false;
+        if (this.taa != null) {
+            this.taa.resetHistory();
+        }
     }
 
     /** The shadow maps describe another world: don't sample them until they are rendered again. */
@@ -2092,10 +2103,73 @@ public final class MetalShaders implements Destroyable {
      * target, with a little sharpening (upscale_fragment); the hand was drawn with the world, the HUD comes after.
      */
     void upscale(final long frame, final long source, final long target, final int width, final int height) {
+        if (ProjectionJitter.enabled()) {
+            this.temporalUpscale(frame, source, target, width, height);
+            return;
+        }
+        this.bilinearUpscale(frame, source, target, width, height);
+    }
+
+    /**
+     * TAA path: render this frame's motion vectors from the world depth, then let MetalFX resolve them against its own
+     * history and stretch the render-scale image over the window in one pass, instead of the bilinear + CAS stretch.
+     */
+    private void temporalUpscale(final long frame, final long source, final long target, final int width, final int height) {
+        if (this.taaUnavailable) {
+            this.bilinearUpscale(frame, source, target, width, height);
+            return;
+        }
+        if (this.taa == null) {
+            this.taa = new MetalFxTemporal(this.device, COLOR_FORMAT, DEPTH_FORMAT);
+        }
+        if (!this.taa.ensure(this.mainWidth, this.mainHeight, width, height)) {
+            this.taaUnavailable = true;
+            LOGGER.warn("Ciderlight: MetalFX temporal scaler is unavailable for these formats, using the bilinear upscale");
+            this.bilinearUpscale(frame, source, target, width, height);
+            return;
+        }
+        this.ensureMotionTexture();
+        this.renderMotionVectors(frame);
+        this.taa.encode(frame, source, this.mainDepth, this.motionTexture, target, ProjectionJitter.pixelX(), ProjectionJitter.pixelY());
+    }
+
+    /** A render-scale RG16Float target for this frame's motion vectors, rebuilt when the render scale changes. */
+    private void ensureMotionTexture() {
+        if (this.motionTexture != 0L && this.motionWidth == this.mainWidth && this.motionHeight == this.mainHeight) {
+            return;
+        }
+        if (this.motionTexture != 0L) {
+            MetalNative.release(this.motionTexture);
+            this.motionTexture = 0L;
+        }
+        this.motionTexture = MetalNative.textureCreate(
+            this.device.context(), MetalConst.MOTION_FORMAT, this.mainWidth, this.mainHeight, 1, 1, 4 | 8
+        );
+        this.motionWidth = this.mainWidth;
+        this.motionHeight = this.mainHeight;
+        if (this.motionTexture == 0L) {
+            throw new IllegalStateException("Ciderlight: could not create the motion vector texture");
+        }
+    }
+
+    private void renderMotionVectors(final long frame) {
+        if (this.motionState == 0L) {
+            this.motionState = this.fullscreenState("motion_vector_fragment", MetalConst.MOTION_FORMAT, "motion vectors");
+        }
+        MetalNative.profileLabel("motion vectors");
+        long enc = MetalNative.passBeginOverwrite(frame, new long[]{this.motionTexture}, this.mainWidth, this.mainHeight);
+        MetalNative.passSetPipeline(enc, this.motionState, 0L, false, false, 0.0F, 0.0F);
+        MetalNative.passSetBytes(enc, 0, this.sampleFrame, FRAME_BYTES, BOTH);
+        MetalNative.passSetTexture(enc, 0, this.mainDepth, 0L, MetalConst.STAGE_FRAGMENT);
+        MetalNative.passDraw(enc, MetalConst.PRIM_TRIANGLES, 0, 3, 1, 0);
+        MetalNative.passEnd(enc);
+    }
+
+    private void bilinearUpscale(final long frame, final long source, final long target, final int width, final int height) {
         if (TAA_PROBE && !this.taaProbeDone) {
             this.taaProbeDone = true;
             long scaler = MetalNative.fxTemporalCreate(
-                this.device.context(), this.mainWidth, this.mainHeight, width, height, COLOR_FORMAT, DEPTH_FORMAT, COLOR_FORMAT
+                this.device.context(), this.mainWidth, this.mainHeight, width, height, COLOR_FORMAT, DEPTH_FORMAT, COLOR_FORMAT, true
             );
             LOGGER.info(
                 "TAA probe: MetalFX temporal scaler={} input={}x{} output={}x{} color={} depth={} motion={} windowFormat=0x{}",
@@ -3012,6 +3086,10 @@ public final class MetalShaders implements Destroyable {
 
     @Override
     public void destroy() {
+        if (this.taa != null) {
+            this.taa.close();
+            this.taa = null;
+        }
         // Libraries and pipeline states belong to the registry (built); the fields only cache them.
         for (java.util.concurrent.CompletableFuture<Long> build : this.built.values()) {
             Prebuild.releaseWhenDone(build, 0L);
@@ -3021,7 +3099,7 @@ public final class MetalShaders implements Destroyable {
             this.volumetricTextures[0], this.volumetricTextures[1], this.shadowColorTexture, this.shadowHistoryTextures[0], this.shadowHistoryTextures[1],
             this.translucentShadowHistoryTextures[0], this.translucentShadowHistoryTextures[1],
             this.foliageBuffer, this.emissiveBuffer, this.cloudMapTexture, this.frameConstantsTexture, this.lightningShadowTexture, this.handSpriteBuffer, this.airNoiseTexture,
-            this.aoRawTexture, this.aoTextures[0], this.aoTextures[1]));
+            this.aoRawTexture, this.aoTextures[0], this.aoTextures[1], this.motionTexture));
         for (long handle : handles) {
             if (handle != 0L) {
                 MetalNative.release(handle);

@@ -715,3 +715,25 @@ fragment float4 upscale_fragment(VOut in [[stage_in]], texture2d<float> source [
     upscaled += (gradient_noise(in.position.xy) - 0.5) / 255.0;
     return float4(upscaled, 1.0);
 }
+
+// TAA motion vectors (-Dciderlight.taa): where this pixel's surface was in the previous frame, in render-scale
+// pixels, which is MetalFX's convention (pixels of the color texture, pointing at the previous location, y down).
+// The matrices carry each frame's subpixel jitter, so the difference includes it and the scaler takes it back out
+// (jitteredMotionVectorsEnabled). World positions are camera-relative here; cameraDelta moves them into the previous
+// frame's camera-relative space, the same way the AO history reprojects.
+fragment float2 motion_vector_fragment(VOut in [[stage_in]],
+                                       constant FrameData &frame [[buffer(0)]],
+                                       depth2d<float> depth [[texture(0)]]) {
+    constexpr sampler s(filter::nearest, address::clamp_to_edge);
+    float d = depth.sample(s, in.uv);
+    float4 world = frame.invViewProj * float4(in.uv * 2.0 - 1.0, d, 1.0);
+    world /= world.w;
+    float4 prev = frame.prevViewProj * float4(world.xyz + frame.cameraDelta.xyz, 1.0);
+    if (prev.w <= 0.0) {
+        return float2(0.0);
+    }
+    float2 prevUv = prev.xy / prev.w * 0.5 + 0.5;
+    // uv is y up (see VOut); MetalFX wants y down, so the vertical difference changes sign.
+    float2 delta = prevUv - in.uv;
+    return float2(delta.x * depth.get_width(), -delta.y * depth.get_height());
+}
