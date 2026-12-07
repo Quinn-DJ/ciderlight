@@ -118,6 +118,8 @@ public final class MetalShaders implements Destroyable {
      * frame sees and the settings its pipelines were built with never differ.
      */
     private static volatile ShaderSettings committed = ShaderSettings.defaults();
+    /** TAA is on and the plants were therefore left still: said once. */
+    private static boolean taaWavingSuppressed;
 
     static void commitSettings(final ShaderSettings settings) {
         committed = settings;
@@ -128,9 +130,23 @@ public final class MetalShaders implements Destroyable {
         return committed.shaders();
     }
 
-    /** Leaves and plants sway in the wind (Waving Plants on the settings page, -Dciderlight.waving). */
+    /**
+     * Leaves and plants sway in the wind (Waving Plants on the settings page, -Dciderlight.waving).
+     *
+     * <p>TAA turns it off for now: the motion vectors come from the depth buffer, which cannot see the wind, so waving
+     * plants would ghost (they cover most of the screen in open terrain). Remove this once the vertex motion pass
+     * writes their velocity.</p>
+     */
     static boolean waving() {
-        return committed.waving();
+        boolean waving = committed.waving();
+        if (waving && ProjectionJitter.enabled()) {
+            if (!taaWavingSuppressed) {
+                taaWavingSuppressed = true;
+                LOGGER.info("Ciderlight: TAA is on, so plants stay still (their wind motion is not followed yet)");
+            }
+            return false;
+        }
+        return waving;
     }
 
     /** Water mirrors the scene around it (screen-space reflections); off: the sky only (-Dciderlight.waterReflections). */
