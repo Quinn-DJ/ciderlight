@@ -12,10 +12,10 @@ using namespace metal;
 #define IDX_SHADOW_COLOR 11
 #define IDX_SHADOW_HISTORY 10
 #define IDX_TRANSLUCENT_SHADOW_HISTORY 15
-#define IDX_AO 9
-#define IDX_CLOUD_SHADOW 8
-#define IDX_FRAME_CONSTANTS 7
-#define IDX_LIGHTNING_SHADOW 6
+#define IDX_AO 19
+#define IDX_CLOUD_SHADOW 18
+#define IDX_FRAME_CONSTANTS 17
+#define IDX_LIGHTNING_SHADOW 16
 
 // std140 layouts of Minecraft's uniform blocks (packed vec3s keep the GLSL offsets).
 struct Globals {
@@ -97,12 +97,9 @@ static float flame_emission(const device uchar *spriteMap, float2 uv, float3 tex
 #endif
 
 struct VertexIn {
-    float3 Position [[attribute(0)]];
-    float4 Color [[attribute(1)]];
-    float2 UV0 [[attribute(2)]];
-    int2 UV2 [[attribute(3)]];
-    int3 ChunkPosition [[attribute(4)]];
-    float ChunkVisibility [[attribute(5)]];
+    int3 ChunkPosition [[attribute(0)]];
+    float ChunkVisibility [[attribute(1)]];
+    int2 BufferStartOffsets [[attribute(2)]];
 };
 
 struct VertexOut {
@@ -116,21 +113,21 @@ struct VertexOut {
     float3 worldPos;   // camera-relative
 };
 
-static float3 camera_relative(VertexIn in, constant Globals &g) {
-    return in.Position + float3(in.ChunkPosition - int3(g.CameraBlockPos)) + float3(g.CameraOffset);
+static float3 camera_relative(VertexIn in, PulledVertex v, constant Globals &g) {
+    return v.position + float3(in.ChunkPosition - int3(g.CameraBlockPos)) + float3(g.CameraOffset);
 }
 
 // Camera-relative position including the wind sway of leaves and plants (identical in the main and shadow passes).
-static float3 swayed_position_at(VertexIn in, constant Globals &g, constant FrameData &frame, uint vertexId, uint baseVertex,
-                                 const device uchar *raw, const device uchar *foliage, float time) {
-    float3 pos = camera_relative(in, g);
-    return pos + foliage_offset_at(in.ChunkPosition, in.Position, length(pos), in.UV0, float(in.UV2.y), vertexId, baseVertex, raw,
-                                   foliage, frame, time);
+static float3 swayed_position_at(VertexIn in, PulledVertex v, constant Globals &g, constant FrameData &frame, uint vertexId,
+                                 texture_buffer<uint, access::read> terrainVertexBuffer, const device uchar *foliage, float time) {
+    float3 pos = camera_relative(in, v, g);
+    return pos + foliage_offset_at(in.ChunkPosition, v.position, length(pos), v.UV0, v.UV2.y, vertexId,
+                                   in.BufferStartOffsets, terrainVertexBuffer, foliage, frame, time);
 }
 
-static float3 swayed_position(VertexIn in, constant Globals &g, constant FrameData &frame, uint vertexId, uint baseVertex,
-                              const device uchar *raw, const device uchar *foliage) {
-    return swayed_position_at(in, g, frame, vertexId, baseVertex, raw, foliage, frame.params.x);
+static float3 swayed_position(VertexIn in, PulledVertex v, constant Globals &g, constant FrameData &frame, uint vertexId,
+                              texture_buffer<uint, access::read> terrainVertexBuffer, const device uchar *foliage) {
+    return swayed_position_at(in, v, g, frame, vertexId, terrainVertexBuffer, foliage, frame.params.x);
 }
 
 vertex VertexOut terrain_vertex(VertexIn in [[stage_in]],
@@ -138,22 +135,22 @@ vertex VertexOut terrain_vertex(VertexIn in [[stage_in]],
                                 constant Projection &proj [[buffer(IDX_PROJECTION)]],
                                 constant TerrainUniform &terrain [[buffer(IDX_TERRAIN)]],
                                 constant FrameData &frame [[buffer(IDX_FRAME)]],
-                                const device uchar *rawVertices [[buffer(IDX_RAW_VERTICES)]],
+                                texture_buffer<uint, access::read> terrainVertexBuffer [[texture(IDX_TERRAIN_VERTEX_BUFFER)]],
                                 const device uchar *foliage [[buffer(IDX_FOLIAGE)]],
-                                uint vertexId [[vertex_id]],
-                                uint baseVertex [[base_vertex]]) {
+                                uint vertexId [[vertex_id]]) {
+    PulledVertex v = decode_terrain_vertex(terrainVertexBuffer, in.BufferStartOffsets, vertexId);
     VertexOut out;
-    float3 pos = swayed_position(in, globals, frame, vertexId, baseVertex, rawVertices, foliage);
+    float3 pos = swayed_position(in, v, globals, frame, vertexId, terrainVertexBuffer, foliage);
     out.position = proj.ProjMat * terrain.ModelViewMat * float4(pos, 1.0);
     out.position.y = -out.position.y; // match the backend's GL-style render target layout
     out.sphericalDistance = length(pos);
     out.cylindricalDistance = max(length(pos.xz), abs(pos.y));
-    out.color = in.Color;
-#if defined(MC_WAVING_DEBUG) && defined(MC_VERTEX_STRIDE)
-    out.color.rgb = foliage_debug_color(in.UV0, vertexId, baseVertex, rawVertices, foliage);
+    out.color = v.color;
+#if defined(MC_WAVING_DEBUG) && defined(MC_WAVING)
+    out.color.rgb = foliage_debug_color(v.UV0, vertexId, in.BufferStartOffsets, terrainVertexBuffer, foliage);
 #endif
-    out.uv0 = in.UV0;
-    out.light = float2(in.UV2);
+    out.uv0 = v.UV0;
+    out.light = v.UV2;
     float dist = length(pos);
     out.chunkVisibility = mix(1.0, in.ChunkVisibility, clamp((dist - 16.0) / 16.0, 0.0, 1.0));
     out.worldPos = pos;
@@ -639,17 +636,17 @@ struct ShadowOut {
 vertex ShadowOut shadow_vertex(VertexIn in [[stage_in]],
                                constant Globals &globals [[buffer(IDX_GLOBALS)]],
                                constant FrameData &frame [[buffer(IDX_FRAME)]],
-                               const device uchar *rawVertices [[buffer(IDX_RAW_VERTICES)]],
+                               texture_buffer<uint, access::read> terrainVertexBuffer [[texture(IDX_TERRAIN_VERTEX_BUFFER)]],
                                const device uchar *foliage [[buffer(IDX_FOLIAGE)]],
-                               uint vertexId [[vertex_id]],
-                               uint baseVertex [[base_vertex]]) {
+                               uint vertexId [[vertex_id]]) {
+    PulledVertex v = decode_terrain_vertex(terrainVertexBuffer, in.BufferStartOffsets, vertexId);
     ShadowOut out;
-    float3 pos = swayed_position(in, globals, frame, vertexId, baseVertex, rawVertices, foliage) + frame.camToAnchor.xyz;
+    float3 pos = swayed_position(in, v, globals, frame, vertexId, terrainVertexBuffer, foliage) + frame.camToAnchor.xyz;
     out.position = frame.shadowMat * float4(pos, 1.0);
     out.mapUV = float2(out.position.x * 0.5 + 0.5, 0.5 - out.position.y * 0.5);
-    out.uv0 = in.UV0;
-    out.color = in.Color.rgb;
-    out.tintSpread = max(in.Color.r, max(in.Color.g, in.Color.b)) - min(in.Color.r, min(in.Color.g, in.Color.b));
+    out.uv0 = v.UV0;
+    out.color = v.color.rgb;
+    out.tintSpread = max(v.color.r, max(v.color.g, v.color.b)) - min(v.color.r, min(v.color.g, v.color.b));
     return out;
 }
 
@@ -703,18 +700,18 @@ struct MotionOut {
 vertex MotionOut motion_vertex(VertexIn in [[stage_in]],
                                constant Globals &globals [[buffer(IDX_GLOBALS)]],
                                constant FrameData &frame [[buffer(IDX_FRAME)]],
-                               const device uchar *rawVertices [[buffer(IDX_RAW_VERTICES)]],
+                               texture_buffer<uint, access::read> terrainVertexBuffer [[texture(IDX_TERRAIN_VERTEX_BUFFER)]],
                                const device uchar *foliage [[buffer(IDX_FOLIAGE)]],
-                               uint vertexId [[vertex_id]],
-                               uint baseVertex [[base_vertex]]) {
-    float3 now = swayed_position(in, globals, frame, vertexId, baseVertex, rawVertices, foliage);
-    float3 before = swayed_position_at(in, globals, frame, vertexId, baseVertex, rawVertices, foliage,
+                               uint vertexId [[vertex_id]]) {
+    PulledVertex v = decode_terrain_vertex(terrainVertexBuffer, in.BufferStartOffsets, vertexId);
+    float3 now = swayed_position(in, v, globals, frame, vertexId, terrainVertexBuffer, foliage);
+    float3 before = swayed_position_at(in, v, globals, frame, vertexId, terrainVertexBuffer, foliage,
                                        frame.params.x - frame.finalParams.w);
     MotionOut out;
     float4 cur = frame.viewProj * float4(now, 1.0);
     float4 prev = frame.prevViewProj * float4(before + frame.cameraDelta.xyz, 1.0);
     out.position = cur;
-    out.uv0 = in.UV0;
+    out.uv0 = v.UV0;
     out.motion = float2(0.0);
     if (cur.w > 0.0 && prev.w > 0.0) {
         float2 curUv = cur.xy / cur.w * 0.5 + 0.5;
@@ -723,7 +720,7 @@ vertex MotionOut motion_vertex(VertexIn in [[stage_in]],
         // uv is y up; MetalFX wants pixels, y down.
         out.motion = float2((prevUv.x - curUv.x) * size.x, (curUv.y - prevUv.y) * size.y);
     }
-    out.coverage = foliage_vertex_kind(in.UV0, vertexId, baseVertex, rawVertices, foliage) != FOLIAGE_NONE ? 1.0 : 0.0;
+    out.coverage = foliage_vertex_kind(v.UV0, vertexId, in.BufferStartOffsets, terrainVertexBuffer, foliage) != FOLIAGE_NONE ? 1.0 : 0.0;
     return out;
 }
 

@@ -169,12 +169,12 @@ static void checkWater(id<MTLDevice> device, id<MTLLibrary> lib) {
 int main(void) { @autoreleasepool {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     require(device != nil, @"No Metal device available");
-    NSString *terrain = [@"#define IDX_GLOBALS 0\n#define IDX_PROJECTION 1\n#define IDX_TERRAIN 2\n#define IDX_FOG 3\n#define IDX_LIGHTMAP 4\n#define IDX_ATLAS 5\n" stringByAppendingString:source(@"terrain.metal")];
+    NSString *terrain = [@"#define IDX_GLOBALS 0\n#define IDX_PROJECTION 1\n#define IDX_TERRAIN 2\n#define IDX_FOG 3\n#define IDX_LIGHTMAP 4\n#define IDX_ATLAS 5\n#define IDX_TERRAIN_VERTEX_BUFFER 6\n" stringByAppendingString:source(@"terrain.metal")];
     compile(device, terrain);
     compile(device, [@"#define ALPHA_CUTOUT 0.5\n" stringByAppendingString:terrain]);
     compile(device, [@"#define MC_REFLECT\n" stringByAppendingString:terrain]);
     compile(device, [@"#define ALPHA_CUTOUT 0.1\n#define MC_REFLECT 1\n" stringByAppendingString:terrain]); // production translucent
-    NSString *waving = [@"#define MC_VERTEX_STRIDE 28\n#define MC_UV_OFFSET 16\n#define MC_POS_OFFSET 0\n" stringByAppendingString:terrain];
+    NSString *waving = [@"#define MC_WAVING 1\n" stringByAppendingString:terrain];
     compile(device, waving);
     compile(device, [@"#define ALPHA_CUTOUT 0.5\n" stringByAppendingString:waving]);
     compile(device, [@"#define MC_REFLECT\n" stringByAppendingString:waving]);

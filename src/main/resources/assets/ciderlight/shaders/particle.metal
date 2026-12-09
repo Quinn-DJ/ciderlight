@@ -10,8 +10,8 @@ using namespace metal;
 #define IDX_FRAME 14
 #define IDX_SHADOW 14
 #define IDX_SHADOW_COLOR 11
-#define IDX_CLOUD_SHADOW 8
-#define IDX_FRAME_CONSTANTS 7
+#define IDX_CLOUD_SHADOW 18
+#define IDX_FRAME_CONSTANTS 17
 
 struct DynamicTransforms {
     float4x4 ModelViewMat;
