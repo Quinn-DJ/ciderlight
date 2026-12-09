@@ -4,10 +4,10 @@ import com.mojang.logging.LogUtils;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
-import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.api.pipeline.BlendFactor;
 import com.mojang.renderpearl.api.pipeline.BlendOp;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
+import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import dev.cidercore.api.MetalDeviceApi;
 import dev.cidercore.api.PipelineFlags;
 import dev.cidercore.api.frame.CloudDraw;
@@ -156,9 +156,9 @@ public final class MetalShaders implements Destroyable {
     private static final int FOLIAGE_INDEX = 13;
     /** OptiFine emissive overlay: per-atlas-cell UV offsets and whether the cell has a _e sprite (terrain.metal). */
     private static final int EMISSIVE_INDEX = 16;
-    private static final int AO_INDEX = 9;
-    private static final int CLOUD_SHADOW_INDEX = 8;
-    private static final int FRAME_CONSTANTS_INDEX = 7;
+    private static final int AO_INDEX = 19;
+    private static final int CLOUD_SHADOW_INDEX = 18;
+    private static final int FRAME_CONSTANTS_INDEX = 17;
     /** The lowest texture slot bindFrame fills; a pipeline with more uniforms than this binds over it. */
     /** Items whose sprites shine when held in first person (CiderlightPipelineTransformer.handShine). */
     private static final String[] METAL_MATERIALS = {"iron", "golden", "diamond", "netherite", "copper", "chainmail"};
@@ -195,7 +195,7 @@ public final class MetalShaders implements Destroyable {
     private static final int FOG_TUNING_OFFSET = FINAL_PARAMS_OFFSET + 16;
     private static final int RAIN_GRID = 64;
     private static final int RAIN_CELL = 4;
-    private static final int LIGHTNING_SHADOW_INDEX = 6;
+    private static final int LIGHTNING_SHADOW_INDEX = 16;
     private static final int LIGHTNING_SHADOW_SIZE = 2048;
     /** The bolt's light is taken to come from this far up it. */
     private static final double LIGHTNING_HEIGHT = 28.0;
@@ -217,7 +217,10 @@ public final class MetalShaders implements Destroyable {
         {-0.375F, 0.375F}, {0.375F, -0.375F}, {0.125F, 0.125F}, {-0.125F, -0.125F}
     };
     /** Ice sprites: drawn nearly opaque so the water underneath does not show through (listed after the shiny ones). */
-    private static final String[] ICE_SPRITES = {"ice", "frosted_ice_0", "frosted_ice_1", "frosted_ice_2", "frosted_ice_3"};
+    private static final String[] ICE_SPRITES = {
+        "ice", "frosted_ice_0", "frosted_ice_1", "frosted_ice_2", "frosted_ice_3",
+        "ice_crystal", "brittle_ice_0", "brittle_ice_1", "brittle_ice_2", "brittle_ice_3"
+    };
     /** Sprites that are all flame: drawn at full brightness like a light source (listed after the ice ones). */
     private static final String[] FLAME_SPRITES = {"fire_0", "fire_1", "soul_fire_0", "soul_fire_1", "campfire_fire", "soul_campfire_fire"};
     /** Sprites with a flame in them: only their bright texels are drawn at full brightness (listed after the flame ones). */
@@ -866,7 +869,7 @@ public final class MetalShaders implements Destroyable {
 
     /** Keep vanilla fog for blindness/darkness and when another graphics backend is active. */
     public static boolean usesWaterScattering(final Camera camera) {
-        if (!enabled() || !"Metal".equals(RenderSystem.getDevice().getDeviceInfo().backendName()) || camera.getFluidInCamera() != FogType.WATER) {
+        if (!enabled() || !"Metal".equals(RenderSystem.getDevice().getDeviceInfo().backendName()) || camera.getFogType() != FogType.WATER) {
             return false;
         }
         return !(camera.entity() instanceof LivingEntity living
@@ -879,7 +882,7 @@ public final class MetalShaders implements Destroyable {
         Camera camera = minecraft.gameRenderer.mainCamera();
         if (!enabled() || minecraft.level == null || !camera.isInitialized()
             || minecraft.level.dimensionType().skybox() != DimensionType.Skybox.OVERWORLD
-            || camera.getFluidInCamera() != FogType.NONE) return false;
+            || camera.getFogType() != FogType.NONE) return false;
         return !(camera.entity() instanceof LivingEntity living
             && (living.hasEffect(MobEffects.BLINDNESS) || living.hasEffect(MobEffects.DARKNESS)));
     }
@@ -933,15 +936,20 @@ public final class MetalShaders implements Destroyable {
     // ---- pipeline classification ----
 
     static int terrainKind(final String pipelineName) {
-        if (!enabled()) {
+        if (!enabled() || !pipelineName.startsWith("minecraft:pipeline/terrain_")
+            || !pipelineName.contains("_multi_draw") || pipelineName.contains("_wireframe")) {
             return PipelineFlags.KIND_NONE;
         }
-        return switch (pipelineName) {
-            case "minecraft:pipeline/solid_terrain_multidraw" -> PipelineFlags.KIND_SOLID;
-            case "minecraft:pipeline/cutout_terrain_multidraw" -> PipelineFlags.KIND_CUTOUT;
-            case "minecraft:pipeline/translucent_terrain_multidraw" -> PipelineFlags.KIND_TRANSLUCENT;
-            default -> PipelineFlags.KIND_NONE;
-        };
+        if (pipelineName.startsWith("minecraft:pipeline/terrain_solid")) {
+            return PipelineFlags.KIND_SOLID;
+        }
+        if (pipelineName.startsWith("minecraft:pipeline/terrain_cutout")) {
+            return PipelineFlags.KIND_CUTOUT;
+        }
+        if (pipelineName.startsWith("minecraft:pipeline/terrain_translucent")) {
+            return PipelineFlags.KIND_TRANSLUCENT;
+        }
+        return PipelineFlags.KIND_NONE;
     }
 
     /**
@@ -964,9 +972,9 @@ public final class MetalShaders implements Destroyable {
             return false;
         }
         String name = pipelineName.substring("minecraft:pipeline/".length());
-        return name.startsWith("entity_cutout") || name.startsWith("entity_solid") || name.equals("item_cutout")
+        return name.startsWith("entity_cutout") || name.startsWith("entity_solid") || name.startsWith("item_cutout")
             || name.equals("entity_translucent") || name.equals("entity_translucent_cull") || name.equals("armor_cutout_no_cull")
-            || name.equals("solid_block") || name.equals("cutout_block") || name.equals("translucent_block");
+            || name.equals("block_solid") || name.equals("block_cutout") || name.equals("block_translucent");
     }
 
     /**
@@ -974,15 +982,15 @@ public final class MetalShaders implements Destroyable {
      * the block-light marker or torch-lit particles go dark. They cast no shadows.
      */
     static boolean isLitParticle(final String pipelineName) {
-        return enabled() && pipelineName.equals("minecraft:pipeline/opaque_particle");
+        return enabled() && pipelineName.equals("minecraft:pipeline/particles_opaque");
     }
 
     /** Uniform slot of each named Minecraft uniform block, in the order the terrain shader expects. */
-    static int[] indicesFor(final List<BindGroupLayout.UniformDescription> uniforms) {
-        return indicesFor(uniforms, "Globals", "Projection", "TerrainUniform", "Fog", "Sampler2", "Sampler0");
+    static int[] indicesFor(final List<CompiledRenderPipeline.CreateInfo.Uniform> uniforms) {
+        return indicesFor(uniforms, "Globals", "Projection", "TerrainUniform", "Fog", "Sampler2", "Sampler0", "TerrainVertexBuffer");
     }
 
-    static int[] indicesFor(final List<BindGroupLayout.UniformDescription> uniforms, final String... names) {
+    static int[] indicesFor(final List<CompiledRenderPipeline.CreateInfo.Uniform> uniforms, final String... names) {
         int[] result = new int[names.length];
         for (int n = 0; n < names.length; n++) {
             result[n] = -1;
@@ -1006,6 +1014,7 @@ public final class MetalShaders implements Destroyable {
         b.append("#define IDX_FOG ").append(idx[3]).append('\n');
         b.append("#define IDX_LIGHTMAP ").append(idx[4]).append('\n');
         b.append("#define IDX_ATLAS ").append(idx[5]).append('\n');
+        b.append("#define IDX_TERRAIN_VERTEX_BUFFER ").append(idx[6]).append('\n');
         if (kind == PipelineFlags.KIND_CUTOUT) {
             b.append("#define ALPHA_CUTOUT 0.5\n");
         }
@@ -1028,7 +1037,7 @@ public final class MetalShaders implements Destroyable {
      * Compiles the replacement opaque-particle shader library (particle.metal), which lights particles like terrain;
      * returns its library handle. Throws if the pipeline's uniforms would overlap the slots bindFrame fills.
      */
-    long compileParticleLibrary(final List<BindGroupLayout.UniformDescription> uniforms) {
+    long compileParticleLibrary(final List<CompiledRenderPipeline.CreateInfo.Uniform> uniforms) {
         if (uniforms.size() > PipelineFlags.FIRST_FRAME_SLOT) {
             throw new IllegalStateException("too many uniforms (" + uniforms.size() + ")");
         }
@@ -1041,7 +1050,7 @@ public final class MetalShaders implements Destroyable {
     }
 
     /** Compiles the replacement terrain shader library for a pipeline; returns its library handle. */
-    long compileTerrainLibrary(final List<BindGroupLayout.UniformDescription> uniforms, final int kind, final String vertexLayout) {
+    long compileTerrainLibrary(final List<CompiledRenderPipeline.CreateInfo.Uniform> uniforms, final int kind, final String vertexLayout) {
         int[] idx = indicesFor(uniforms);
         synchronized (this) {
             if (this.uniformIndices == null) {
@@ -1057,35 +1066,24 @@ public final class MetalShaders implements Destroyable {
      * the chunk vertex buffer. Empty (no waving) unless the layout is the expected float3 position and float2 UV in
      * vertex buffer slot 0.
      */
-    static String vertexLayoutDefines(final com.mojang.renderpearl.backend.api.BackendRenderPipeline.CreateInfo info) {
+    static String vertexLayoutDefines(final CompiledRenderPipeline.CreateInfo info) {
         if (!waving()) {
             return "";
         }
-        int stride = -1;
-        for (var vb : info.vertexBuffers()) {
-            if (vb.bufferSlot() == 0 && vb.stepRate() == 0) {
-                stride = vb.stride();
-            }
-        }
-        int pos = -1;
-        int uv = -1;
+        boolean hasOffsets = false;
         for (var attrib : info.attribBindings()) {
-            if (attrib.bufferSlot() != 0) {
-                continue;
-            }
-            if (attrib.location() == 0 && attrib.format() == GpuFormat.RGB32_FLOAT) {
-                pos = attrib.offset();
-            } else if (attrib.location() == 2 && attrib.format() == GpuFormat.RG32_FLOAT) {
-                uv = attrib.offset();
+            if (attrib.bufferSlot() == 0 && attrib.location() == 2 && attrib.format() == GpuFormat.RG32_SINT) {
+                hasOffsets = true;
+                break;
             }
         }
-        if (stride <= 0 || pos < 0 || uv < 0) {
+        if (!hasOffsets) {
             LOGGER.warn("Ciderlight shaders: unexpected terrain vertex layout in {}, foliage will not wave", info.name());
             return "";
         }
-        String defines = "#define MC_VERTEX_STRIDE " + stride + "u\n#define MC_UV_OFFSET " + uv + "\n#define MC_POS_OFFSET " + pos + "\n";
+        String defines = "#define MC_WAVING 1\n";
         if (MetalDebug.ENABLED) {
-            LOGGER.info("Ciderlight shaders: waving foliage for {} ({})", info.name(), defines.replace('\n', ' '));
+            LOGGER.info("Ciderlight shaders: waving foliage for {} (pulled vertex buffer)", info.name());
         }
         return defines + (Boolean.getBoolean("ciderlight.wavingDebug") ? "#define MC_WAVING_DEBUG 1\n" : "");
     }
@@ -2253,8 +2251,8 @@ public final class MetalShaders implements Destroyable {
         MetalNative.passSetPipeline(enc, state, 0L, false, false, 0.0F, 0.0F);
         MetalNative.passSetBytes(enc, FRAME_INDEX, this.sampleFrame, FRAME_BYTES, MetalConst.STAGE_VERTEX);
         MetalNative.passSetBuffer(enc, FOLIAGE_INDEX, this.foliageBuffer(), 0L, MetalConst.STAGE_VERTEX);
-        MetalNative.passSetVertexBuffer(enc, 0, cutout.vertexBuffer(), cutout.vertexOffset());
-        MetalNative.passSetVertexBuffer(enc, 1, cutout.instanceBuffer(), cutout.instanceOffset());
+        MetalNative.passSetVertexBuffer(enc, 0, cutout.instanceBuffer(), cutout.instanceOffset());
+        MetalNative.passSetTexture(enc, idx[6], cutout.vertexTexelView(), 0L, MetalConst.STAGE_VERTEX);
         MetalNative.passSetBuffer(enc, idx[0], cutout.globals(), cutout.globalsOffset(), MetalConst.STAGE_VERTEX);
         MetalNative.passSetTexture(enc, idx[5], cutout.atlas(), cutout.atlasSampler(), MetalConst.STAGE_FRAGMENT);
         // Only the blocks the wind still moves matter (foliage.metal fades it out by 96 blocks): cull the rest with an
@@ -2510,8 +2508,8 @@ public final class MetalShaders implements Destroyable {
                 }
                 MetalNative.passSetPipeline(enc, this.shadowTranslucentState, 0L, false, false, 0.0F, 0.0F);
             }
-            MetalNative.passSetVertexBuffer(enc, 0, draw.vertexBuffer(), draw.vertexOffset());
-            MetalNative.passSetVertexBuffer(enc, 1, draw.instanceBuffer(), draw.instanceOffset());
+            MetalNative.passSetVertexBuffer(enc, 0, draw.instanceBuffer(), draw.instanceOffset());
+            MetalNative.passSetTexture(enc, idx[6], draw.vertexTexelView(), 0L, MetalConst.STAGE_VERTEX);
             MetalNative.passSetBuffer(enc, idx[0], draw.globals(), draw.globalsOffset(), MetalConst.STAGE_VERTEX);
             MetalNative.passSetTexture(enc, idx[5], draw.atlas(), draw.atlasSampler(), MetalConst.STAGE_FRAGMENT);
             this.drawShadowSections(enc, draw, cullUniforms);
@@ -2609,8 +2607,8 @@ public final class MetalShaders implements Destroyable {
                 currentKind = draw.kind();
                 MetalNative.passSetPipeline(enc, this.terrainShadowState(draw), this.shadowDepthState, false, false, 1.0F, 2.0F);
             }
-            MetalNative.passSetVertexBuffer(enc, 0, draw.vertexBuffer(), draw.vertexOffset());
-            MetalNative.passSetVertexBuffer(enc, 1, draw.instanceBuffer(), draw.instanceOffset());
+            MetalNative.passSetVertexBuffer(enc, 0, draw.instanceBuffer(), draw.instanceOffset());
+            MetalNative.passSetTexture(enc, idx[6], draw.vertexTexelView(), 0L, MetalConst.STAGE_VERTEX);
             MetalNative.passSetBuffer(enc, idx[0], draw.globals(), draw.globalsOffset(), MetalConst.STAGE_VERTEX);
             if (draw.kind() == PipelineFlags.KIND_CUTOUT) {
                 MetalNative.passSetTexture(enc, idx[5], draw.atlas(), draw.atlasSampler(), MetalConst.STAGE_FRAGMENT);

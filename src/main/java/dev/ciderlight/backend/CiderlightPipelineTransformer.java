@@ -1,5 +1,6 @@
 package dev.ciderlight.backend;
 
+import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
 import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
 import dev.cidercore.api.MetalDeviceApi;
@@ -36,7 +37,7 @@ final class CiderlightPipelineTransformer implements PipelineTransformer {
     }
 
     @Override
-    public @Nullable PipelinePlan plan(final MetalDeviceApi device, final BackendRenderPipeline.CreateInfo info) {
+    public @Nullable PipelinePlan plan(final MetalDeviceApi device, final CompiledRenderPipeline.CreateInfo info) {
         int terrainKind = MetalShaders.terrainKind(info.name());
         boolean litParticle = MetalShaders.isLitParticle(info.name());
         boolean emissiveLayer = MetalShaders.isEmissiveLayer(info.name());
@@ -44,7 +45,7 @@ final class CiderlightPipelineTransformer implements PipelineTransformer {
         int alphaMode = terrainKind == PipelineFlags.KIND_TRANSLUCENT ? PipelineFlags.ALPHA_FROM_SHADER
             : isOpaqueCloud(info.name()) ? PipelineFlags.ALPHA_ZERO : PipelineFlags.ALPHA_VANILLA;
         int[] base = MetalRenderPipeline.describe(info, alphaMode);
-        int[] skyUniforms = MetalShaders.enabled() && info.name().equals("minecraft:pipeline/sky")
+        int[] skyUniforms = MetalShaders.enabled() && info.name().equals("minecraft:pipeline/sky_disc")
             ? MetalShaders.indicesFor(info.uniforms(), "DynamicTransforms", "Projection") : null;
         int[] terrainUniforms = terrainKind != PipelineFlags.KIND_NONE ? MetalShaders.indicesFor(info.uniforms()) : null;
         boolean entity = MetalShaders.castsEntityShadow(info.name()) || litParticle || emissiveLayer;
@@ -113,7 +114,7 @@ final class CiderlightPipelineTransformer implements PipelineTransformer {
     }
 
     private static boolean isOpaqueCloud(final String pipeline) {
-        return MetalShaders.enabled() && (pipeline.equals("minecraft:pipeline/clouds") || pipeline.equals("minecraft:pipeline/flat_clouds"));
+        return MetalShaders.enabled() && (pipeline.equals("minecraft:pipeline/clouds") || pipeline.equals("minecraft:pipeline/clouds_flat"));
     }
 
     /**
@@ -265,9 +266,7 @@ final class CiderlightPipelineTransformer implements PipelineTransformer {
      * other pipelines, or when the translated shader does not look as expected.
      */
     private static @Nullable String handShine(final String pipeline, final String source) {
-        if (!MetalShaders.enabled()
-            || !(pipeline.equals("minecraft:pipeline/item_cutout") || pipeline.equals("minecraft:pipeline/item_translucent")
-                || pipeline.equals("minecraft:pipeline/item_translucent_glint"))) {
+        if (!MetalShaders.enabled() || !pipeline.startsWith("minecraft:pipeline/item_")) {
             return null;
         }
         String inputs = "struct main0_in\n{\n";

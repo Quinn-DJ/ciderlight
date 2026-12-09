@@ -84,7 +84,8 @@ public final class CiderlightFrameExtension implements FrameExtension {
 
     @Override
     public boolean isMainPass(final RenderPassDescriptor descriptor) {
-        return MetalShaders.enabled() && descriptor.depthAttachment() != null && descriptor.colorAttachments().size() == 1
+        return MetalShaders.enabled() && descriptor.layout().subpass(0).depthStencilAttachment() >= 0
+            && descriptor.layout().subpass(0).colorAttachments().size() == 1
             && "Main".equals(descriptor.label().get());
     }
 
