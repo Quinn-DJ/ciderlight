@@ -13,13 +13,8 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * Ciderlight's settings menu (the first of the two levels), opened from the Ciderlight button in Video Settings
- * (VideoSettingsScreenMixin) or the K/O key bindings. It lists one entry per section — Shaders, Lighting, Fog — and
- * each opens its own screen (CiderlightShadersScreen, CiderlightLightingScreen, CiderlightFogScreen). The status line
- * and the Apply/Done footer are shared through CiderlightSettingsBase, so a change made one level down is reported
- * here as well.
- *
- * <p>Everything is saved to config/ciderlight.properties. The menu itself has no options of its own; Done (or Esc)
- * applies anything still staged and returns to Video Settings.</p>
+ * (VideoSettingsScreenMixin) or the K/O key bindings. Lists one entry per section: Shaders, Lighting &amp; Color,
+ * Shadows &amp; AO, Water, and Atmosphere &amp; World.
  */
 public class CiderlightSettingsScreen extends CiderlightSettingsBase {
     private static final Component TITLE = Component.translatable("ciderlight.settings.title");
@@ -38,6 +33,10 @@ public class CiderlightSettingsScreen extends CiderlightSettingsBase {
             () -> new CiderlightShadersScreen(this, this.options));
         this.category("ciderlight.screen.lighting", "ciderlight.screen.lighting.tooltip",
             () -> new CiderlightLightingScreen(this, this.options));
+        this.category("ciderlight.screen.shadows", "ciderlight.screen.shadows.tooltip",
+            () -> new CiderlightShadowScreen(this, this.options));
+        this.category("ciderlight.screen.water", "ciderlight.screen.water.tooltip",
+            () -> new CiderlightWaterScreen(this, this.options));
         this.category("ciderlight.screen.fog", "ciderlight.screen.fog.tooltip",
             () -> new CiderlightFogScreen(this, this.options));
     }
@@ -45,7 +44,7 @@ public class CiderlightSettingsScreen extends CiderlightSettingsBase {
     private void category(final String labelKey, final String tooltipKey, final Supplier<Screen> screen) {
         Button button = Button.builder(Component.translatable(labelKey), pressed -> {
             if (this.minecraft != null) {
-                this.minecraft.setScreenAndShow(screen.get());
+                this.minecraft.gui.setScreen(screen.get());
             }
         }).tooltip(Tooltip.create(Component.translatable(tooltipKey))).build();
         this.categories.add(button);

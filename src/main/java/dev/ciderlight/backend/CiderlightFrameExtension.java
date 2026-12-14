@@ -181,6 +181,11 @@ public final class CiderlightFrameExtension implements FrameExtension {
     }
 
     @Override
+    public boolean needsUpscaleAtFullScale() {
+        return ProjectionJitter.enabled();
+    }
+
+    @Override
     public void upscale(final GpuTexture source, final GpuTexture target, final int width, final int height) {
         this.shaders.upscale(this.device.currentFrame(), ((MetalTexture)source).handle(), ((MetalTexture)target).handle(), width, height);
     }

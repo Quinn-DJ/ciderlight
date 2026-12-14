@@ -97,7 +97,7 @@ public final class CiderlightKeybinds {
         }
         while (open.consumeClick()) {
             if (minecraft.gui.screen() == null && minecraft.level != null && ShaderSetting.available()) {
-                minecraft.setScreenAndShow(new CiderlightSettingsScreen(null, minecraft.options));
+                minecraft.gui.setScreen(new CiderlightSettingsScreen(null, minecraft.options));
             }
         }
     }

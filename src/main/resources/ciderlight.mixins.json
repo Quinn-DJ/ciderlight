@@ -11,7 +11,9 @@
     "EntityRendererMixin",
     "BlockEntityRenderDispatcherMixin",
     "ClientPacketListenerMixin",
-    "ProjectionJitterMixin"
+    "ProjectionJitterMixin",
+    "RenderTypeInvoker",
+    "EquipmentLayerRendererMixin"
   ],
   "injectors": {
     "defaultRequire": 1

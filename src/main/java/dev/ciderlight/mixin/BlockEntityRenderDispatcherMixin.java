@@ -27,8 +27,10 @@ public class BlockEntityRenderDispatcherMixin {
             return;
         }
         int held = MetalShaders.heldLightAt(Vec3.atCenterOf(state.blockPos));
-        if (held > LightCoordsUtil.block(state.lightCoords)) {
-            state.lightCoords = LightCoordsUtil.pack(held, LightCoordsUtil.sky(state.lightCoords));
+        int sky = LightCoordsUtil.sky(state.lightCoords);
+        int floor = Math.max(held, MetalShaders.caveLightFloor(sky));
+        if (floor > LightCoordsUtil.block(state.lightCoords)) {
+            state.lightCoords = LightCoordsUtil.pack(floor, sky);
         }
     }
 }

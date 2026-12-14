@@ -19,8 +19,10 @@ public class EntityRendererMixin {
     private void ciderlight$heldLight(final Entity entity, final float partialTick, final CallbackInfoReturnable<Integer> cir) {
         int held = MetalShaders.heldLightAt(entity.getLightProbePosition(partialTick));
         int coords = cir.getReturnValue();
-        if (held > LightCoordsUtil.block(coords)) {
-            cir.setReturnValue(LightCoordsUtil.pack(held, LightCoordsUtil.sky(coords)));
+        int sky = LightCoordsUtil.sky(coords);
+        int floor = Math.max(held, MetalShaders.caveLightFloor(sky));
+        if (floor > LightCoordsUtil.block(coords)) {
+            cir.setReturnValue(LightCoordsUtil.pack(floor, sky));
         }
     }
 }

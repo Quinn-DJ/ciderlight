@@ -72,6 +72,7 @@ struct LightOut {
     float2 uv0;
     int2 overlay;
     float blockLight;
+    float skyLight;
 };
 
 vertex LightOut entity_light_vertex(LightIn in [[stage_in]],
@@ -84,6 +85,7 @@ vertex LightOut entity_light_vertex(LightIn in [[stage_in]],
     out.uv0 = in.UV0;
     out.overlay = in.UV1;
     out.blockLight = saturate(float(in.UV2.x) / 240.0);
+    out.skyLight = saturate(float(in.UV2.y) / 240.0);
     return out;
 }
 
@@ -127,6 +129,7 @@ vertex LightOut particle_light_vertex(ParticleLightIn in [[stage_in]],
     out.uv0 = in.UV0;
     out.overlay = int2(0);
     out.blockLight = saturate(float(in.UV2.x) / 240.0);
+    out.skyLight = saturate(float(in.UV2.y) / 240.0);
     return out;
 }
 
@@ -147,6 +150,7 @@ vertex LightOut block_light_vertex(BlockLightIn in [[stage_in]],
     out.uv0 = in.UV0;
     out.overlay = int2(0);
     out.blockLight = saturate(float(in.UV2.x) / 240.0);
+    out.skyLight = saturate(float(in.UV2.y) / 240.0);
     return out;
 }
 
@@ -165,7 +169,7 @@ fragment float4 entity_light_fragment(LightOut in [[stage_in]],
         bool whiteFlash = in.overlay.x > 0 && in.overlay.y == 10;
         return float4(0.0, 0.0, 0.0, whiteFlash ? ENTITY_FLASH_ALPHA : ENTITY_GLOW_ALPHA);
     }
-    return float4(0.0, 0.0, 0.0, encode_entity_light(in.blockLight));
+    return float4(0.0, 0.0, 0.0, encode_entity_light(in.blockLight, in.skyLight < 0.25));
 }
 
 // Where the flame particles' sprites (flame, soul and copper flame, lava) lie in the particle atlas: u0, v0, u1, v1.
@@ -193,7 +197,7 @@ fragment float4 particle_light_fragment(LightOut in [[stage_in]],
     if (atlas.sample(atlasSampler, in.uv0).a < 0.1) {
         discard_fragment();
     }
-    return float4(0.0, 0.0, 0.0, is_flame_sprite(flames, in.uv0) ? ENTITY_EMISSIVE_ALPHA : encode_entity_light(in.blockLight));
+    return float4(0.0, 0.0, 0.0, is_flame_sprite(flames, in.uv0) ? ENTITY_EMISSIVE_ALPHA : encode_entity_light(in.blockLight, in.skyLight < 0.25));
 }
 
 // The same, for particles particle.metal has already lit like terrain: alpha 0 tells the composite pass to leave

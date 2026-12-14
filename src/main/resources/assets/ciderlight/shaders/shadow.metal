@@ -66,13 +66,13 @@ static float cloud_shadow(constant FrameData &frame, texture2d<float> cloudMap, 
     for (int i = 0; i < 8; i++) {
         sum += cloudMap.sample(linear, uv + SHADOW_TAPS[i] * frame.params.z * CLOUD_SHADOW_RADIUS_TEXELS, level(0)).r;
     }
-    return sum / 8.0;
+    return saturate(mix(1.0, sum / 8.0, frame.shadowTuning.y));
 }
 
 // One tap of the cloud map at a camera-relative point, for volumes (fog, water) that integrate many points.
 static float cloud_shadow_point(constant FrameData &frame, texture2d<float> cloudMap, float2 uv, float height) {
     constexpr sampler linear(address::clamp_to_edge, filter::linear);
-    return height >= frame.cameraPos.w ? 1.0 : cloudMap.sample(linear, uv, level(0)).r;
+    return height >= frame.cameraPos.w ? 1.0 : saturate(mix(1.0, cloudMap.sample(linear, uv, level(0)).r, frame.shadowTuning.y));
 }
 
 static float3 shadow_visibility(constant FrameData &frame, depth2d<float> shadowMap, sampler shadowSampler,
@@ -88,7 +88,7 @@ static float3 shadow_visibility(constant FrameData &frame, depth2d<float> shadow
         return float3(1.0);
     }
     float z = sp.z - 0.0005;
-    float2 radius = float2(frame.params.z * SHADOW_RADIUS_TEXELS);
+    float2 radius = float2(frame.params.z * SHADOW_RADIUS_TEXELS * frame.shadowTuning.x);
     // Four taps spread around the disc first: where they agree the surface is fully lit or fully shadowed (most of
     // the screen) and the other eight would only repeat them. Penumbrae get the whole disc.
     float sum = shadowMap.sample_compare(shadowSampler, uv + SHADOW_TAPS[1] * radius, z)

@@ -38,6 +38,6 @@ public final class CiderlightSettingsPage implements SettingsPage {
 
 	@Override
 	public void open(final Minecraft minecraft, final @Nullable Screen parent) {
-		minecraft.setScreenAndShow(new CiderlightSettingsScreen(parent, minecraft.options));
+		minecraft.gui.setScreen(new CiderlightSettingsScreen(parent, minecraft.options));
 	}
 }

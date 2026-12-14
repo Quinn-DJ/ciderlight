@@ -117,7 +117,7 @@ static float3 foliage_offset_at(int3 chunkPos, float3 localPos, float cameraDist
     // (petals, lily pads) stay put.
     float rise = saturate(localPos.y - opposite.position.y);
     float3 absPos = float3(chunkPos) + localPos;
-    float3 w = wind_field(absPos, time, frame.params.y);
+    float3 w = wind_field(absPos, time * frame.worldTuning.w, frame.params.y);
     // No wind deep underground (lush caves); fades in over the first few sky light levels.
     float open = saturate(skyLight / 64.0);
     float3 offset;
@@ -129,7 +129,7 @@ static float3 foliage_offset_at(int3 chunkPos, float3 localPos, float cameraDist
         float weight = kind == FOLIAGE_UPPER ? 1.0 + 0.5 * rise : rise;
         offset = float3(w.x, 0.0, w.z) * (0.065 * weight);
     }
-    return offset * (open * (1.0 - smoothstep(FOLIAGE_FADE_START, FOLIAGE_FADE_END, cameraDistance)));
+    return offset * (open * (1.0 - smoothstep(FOLIAGE_FADE_START, FOLIAGE_FADE_END, cameraDistance)) * frame.worldTuning.z);
 #else
     return float3(0.0);
 #endif

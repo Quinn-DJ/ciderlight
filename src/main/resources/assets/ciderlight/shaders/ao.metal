@@ -236,6 +236,6 @@ constant float AO_STRENGTH = 0.6;
 // Around sunrise and sunset the light is low and directional, and the creases it leaves in shade read much deeper.
 constant float AO_STRENGTH_GOLDEN = 0.95;
 
-static float ao_apply(float visibility, float golden = 0.0) {
-    return mix(1.0, visibility * (0.5 + 0.5 * visibility), mix(AO_STRENGTH, AO_STRENGTH_GOLDEN, golden));
+static float ao_apply(float visibility, float golden = 0.0, float strength = 1.0) {
+    return mix(1.0, visibility * (0.5 + 0.5 * visibility), saturate(mix(AO_STRENGTH, AO_STRENGTH_GOLDEN, golden) * strength));
 }

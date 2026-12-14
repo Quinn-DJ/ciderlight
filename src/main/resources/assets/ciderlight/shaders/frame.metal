@@ -15,7 +15,7 @@ struct FrameData {
     float4x4 prevViewProj;
     float4 temporal;      // x frame index, y fog history valid, z shadow history valid, w shadow history weight
     float4 cameraDelta;
-    float4 aoParams;      // x: how many pixels apart the ambient-occlusion texels are (2 when unset)
+    float4 aoParams;      // x: how many pixels apart the ambient-occlusion texels are (2 when unset); yz: TAA jitter delta (prev - cur, px); w: first-person hand reactive weight
     float4 airNear;       // extra mist around the camera: x how much denser the air is at the camera, y the distance (blocks) over which that fades; z golden hour (1 with the sun at the horizon, 0 high up or at night)
     float4 lightning;     // xyz: the nearest lightning bolt relative to the camera, w: how brightly it lights the world
     float4 lightningEye;  // xyz: the camera relative to the point the bolt's shadow map is seen from, w: that map is valid
@@ -30,7 +30,12 @@ struct FrameData {
     float4 burstLights[8]; // light thrown by explosions: xyz relative to the camera, w intensity 0-1; the list ends at the first 0
     float4 finalParams;   // x: world render scale (1 when no upscale pass), yz: render-scale size, w: seconds since the last frame
     float4 fogTuning;     // fog sliders (FogSetting), 1 = the tuned look: x density, y sun/moon scattering, z mist height, w fog reach
-    float4 reserved[10];  // unused; keeps the offsets of the fields below
+    float4 colorTuning;   // x contrast (1 = tuned), y colorTemp (-1..1, 0 = tuned), z vignette (1 = tuned), w casSharpness (0..1, 0.6 = tuned)
+    float4 lightExtra;    // x torchWarmth (1 = tuned), y caveLight (1 = tuned), z emissiveStrength (1 = tuned), w materialGlint (1 = tuned)
+    float4 shadowTuning;  // x shadowSoftness (1 = tuned), y cloudShadows (1 = tuned), z aoStrength (1 = tuned), w aerialPerspective (1 = tuned)
+    float4 waterTuning;   // x waterClarity (1 = tuned), y reflectionStrength (1 = tuned), z waveStrength (1 = tuned), w waveSpeed (1 = tuned)
+    float4 worldTuning;   // x waterCaustics (1 = tuned), y waterFoam (1 = tuned), z wavingStrength (1 = tuned), w wavingSpeed (1 = tuned)
+    float4 reserved[5];   // unused; keeps the offsets of the fields below
     float4 waterParams;   // x underwater, y local surface relative to camera, z surface sky light, w extinction scale
     float4x4 farShadowMat;
     float4 farCamToAnchor; // xyz camera minus far-map anchor, w valid
@@ -63,9 +68,11 @@ static float3 highlight_rolloff(float3 c) {
     return min(c, knee) + (1.0 - knee) * (1.0 - exp(-over / (1.0 - knee)));
 }
 
-// Alpha 1 belongs to vanilla geometry with unknown light. Leave a gap that survives RGBA8 quantization.
-static float encode_entity_light(float blockLight) {
-    return 0.5 + 0.45 * saturate(blockLight);
+// Alpha 1 belongs to vanilla geometry with unknown light. Split [128/255, 233/255] into two exact 45/255 ranges
+// (3 RGBA8 steps per Minecraft light level 0..15 -> zero quantization error) so the composite knows whether the entity
+// is outdoors (sky light >= 4/15) or in a cave (sky light < 4/15).
+static float encode_entity_light(float blockLight, bool inCave = false) {
+    return ((inCave ? 188.0 : 128.0) + 45.0 * saturate(blockLight)) / 255.0;
 }
 
 // Between the block-light range and 1: a flame particle, which is a light source itself (see entity_emissive).
@@ -83,6 +90,12 @@ constant float ENTITY_FLASH_BRIGHTNESS = 0.85;
 // source. Shared by terrain and the entity composite so mobs are lit like the ground around them.
 static float torch_light(float blockL) {
     return pow(blockL, 1.8) * (0.85 + 0.45 * pow(blockL, 6.0)) * 1.6;
+}
+
+// Block-light colour tint: 0 = cool incandescent white, 1 = tuned warm amber, 2 = deep orange campfire glow.
+static float3 torch_color(float warmth) {
+    return warmth <= 1.0 ? mix(float3(1.0, 0.94, 0.86), float3(1.0, 0.66, 0.30), saturate(warmth))
+                         : mix(float3(1.0, 0.66, 0.30), float3(1.0, 0.44, 0.10), saturate(warmth - 1.0));
 }
 
 // Block light (0-1) reaching a surface at `worldPos` (camera-relative) facing `normal` from the light sources players
@@ -151,8 +164,16 @@ static float rain_exposure(constant FrameData &frame, float2 xz) {
     return mix(mix(corner[0], corner[1], f.x), mix(corner[2], corner[3], f.x), f.y);
 }
 
+static bool entity_in_cave(float alpha) {
+    return alpha >= 180.5 / 255.0 && alpha < 0.9625;
+}
+
 static float decode_entity_light(float alpha) {
-    return alpha < 0.995 ? saturate((alpha - 0.5) / 0.45) : 0.0;
+    if (alpha >= 0.9625) {
+        return 0.0;
+    }
+    float base = alpha >= 180.5 / 255.0 ? 188.0 : 128.0;
+    return saturate((alpha * 255.0 - base) / 45.0);
 }
 
 static bool entity_emissive(float alpha) {

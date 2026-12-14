@@ -128,6 +128,13 @@ public final class MetalShaders implements Destroyable {
         return committed.shaders();
     }
 
+    /** Set once MetalFX refuses the target formats, so projection jitter turns off along with the temporal resolve. */
+    private static volatile boolean taaFailed;
+
+    static boolean taaFailed() {
+        return taaFailed;
+    }
+
     /** Leaves and plants sway in the wind (Waving Plants on the settings page, -Dciderlight.waving). */
     static boolean waving() {
         return committed.waving();
@@ -193,6 +200,16 @@ public final class MetalShaders implements Destroyable {
     private static final int FINAL_PARAMS_OFFSET = BURST_LIGHT_OFFSET + BURST_LIGHTS * 16;
     /** Fog sliders (FogSetting): x density, y sun/moon scattering, z mist height, w reach (1 = the tuned look). */
     private static final int FOG_TUNING_OFFSET = FINAL_PARAMS_OFFSET + 16;
+    /** Color/tone sliders: x contrast, y colorTemp, z vignette, w casSharpness. */
+    private static final int COLOR_TUNING_OFFSET = FOG_TUNING_OFFSET + 16;
+    /** Extra light/material sliders: x torchWarmth, y caveLight, z emissiveStrength, w materialGlint. */
+    private static final int LIGHT_EXTRA_OFFSET = COLOR_TUNING_OFFSET + 16;
+    /** Shadow/AO/aerial sliders: x shadowSoftness, y cloudShadows, z aoStrength, w aerialPerspective. */
+    private static final int SHADOW_TUNING_OFFSET = LIGHT_EXTRA_OFFSET + 16;
+    /** Water sliders: x waterClarity, y reflectionStrength, z waveStrength, w waveSpeed. */
+    private static final int WATER_TUNING_OFFSET = SHADOW_TUNING_OFFSET + 16;
+    /** Water/foliage sliders: x waterCaustics, y waterFoam, z wavingStrength, w wavingSpeed. */
+    private static final int WORLD_TUNING_OFFSET = WATER_TUNING_OFFSET + 16;
     private static final int RAIN_GRID = 64;
     private static final int RAIN_CELL = 4;
     private static final int LIGHTNING_SHADOW_INDEX = 16;
@@ -205,7 +222,9 @@ public final class MetalShaders implements Destroyable {
     /** Cloud shadows are soft: a small map over the near shadow map's area holds them (shadow.metal, cloud_shadow). */
     private static final int CLOUD_MAP_SIZE = 512;
     private static final int AIR_NOISE_TABLE = 256; // AIR_NOISE_TABLE in atmosphere.metal
-    private static final float SHADOW_RADIUS = Float.parseFloat(System.getProperty("ciderlight.shadowDistance", "112"));
+    private static float shadowRadius() {
+        return ShadowSetting.DISTANCE.current();
+    }
     /** An optional cap on how far fog and its light shafts reach; by default they reach as far as the render distance. */
     private static final float FOG_DISTANCE = Math.clamp(Float.parseFloat(System.getProperty("ciderlight.fogDistance", "1024")), 32.0F, 1024.0F);
     /** Above this half-width (blocks) the distant map doubles its resolution, so long render distances keep sharp shafts. */
@@ -303,8 +322,8 @@ public final class MetalShaders implements Destroyable {
     /** The settings this generation of shaders and pipelines was built for (ShaderSettings). */
     private final ShaderSettings settings;
     /** The near shadow map's resolution; the glass/water tint map has half of it (see shadow_fragment_translucent). */
-    private final int shadowSize;
-    private final int transmissionSize;
+    private int shadowSize;
+    private int transmissionSize;
     private final String terrainSource;
     private final String entitySource;
     private final String particleSource;
@@ -423,9 +442,11 @@ public final class MetalShaders implements Destroyable {
     /** -Dciderlight.taaDebug=true: draw the motion vectors instead of resolving, to check them by eye. */
     private static final boolean TAA_DEBUG = Boolean.getBoolean("ciderlight.taaDebug");
     private long motionDebugState;
-    /** 1x1 zero targets, bound when the vegetation pass did not run so the resolve sees coverage 0. */
+    /** 1x1 zero targets, bound when the vegetation or hand pass did not run so the resolve sees coverage/depth 0. */
     private long zeroMotionTexture;
     private long zeroCoverageTexture;
+    private long zeroDepthTexture;
+    private boolean taaActive = ShaderToggle.TEMPORAL_AA.enabled();
     /** Seconds since the last frame, for the wind's motion between frames (0 with the bench clock frozen). */
     private float frameTimeDelta;
     /** R8 mask for MetalFX: 1 where the frame has no motion vectors (entities, particles, the held item). */
@@ -523,8 +544,8 @@ public final class MetalShaders implements Destroyable {
         this.device = device;
         this.quality = quality;
         this.settings = settings;
-        this.shadowSize = quality.shadowSize;
-        this.transmissionSize = Math.max(1, quality.shadowSize / 2);
+        this.shadowSize = ShadowSizeSetting.effective(quality.shadowSize);
+        this.transmissionSize = Math.max(1, this.shadowSize / 2);
         this.farShadowSize = quality.farShadowSize;
         this.terrainSource = quality.defines() + loadSource("terrain.metal");
         this.entitySource = quality.defines() + loadSource("entity.metal");
@@ -795,11 +816,32 @@ public final class MetalShaders implements Destroyable {
      * its shader (held_light in frame.metal); mobs and items get it added to their own light (EntityRendererMixin).
      */
     public static int heldLightAt(final Vec3 pos) {
+        float scale = LightSetting.HELD_LIGHT.scale();
+        if (scale <= 0.0F) {
+            return 0;
+        }
         float light = 0.0F;
         for (int i = 0; i < heldLights; i++) {
-            light = Math.max(light, heldLightLevel[i] - (float)pos.distanceTo(heldLightPos[i]));
+            light = Math.max(light, heldLightLevel[i] * scale - (float)pos.distanceTo(heldLightPos[i]));
         }
-        return Math.round(light);
+        return Math.clamp(Math.round(light), 0, 15);
+    }
+
+    /**
+     * Minimum block-light level (0..13) for entities and block entities in caves (sky light &lt; 4) when Cave Light is
+     * raised above 100%. Lifting their lightmap before vanilla's entity shader runs avoids crushing dark mob textures
+     * into near-zero RGBA8 values that composite.metal cannot cleanly recover.
+     */
+    public static int caveLightFloor(final int skyLight) {
+        if (!enabled() || skyLight >= 4) {
+            return 0;
+        }
+        float scale = LightSetting.CAVE_LIGHT.scale();
+        if (scale <= 1.0F) {
+            return 0;
+        }
+        float mask = (4 - skyLight) / 4.0F;
+        return Math.clamp(Math.round((float)(Math.log(scale) / Math.log(6.0)) * 13.0F * mask), 0, 13);
     }
 
     /** The light a held item gives off: that of its block (torches, lanterns, glowstone), or of the lava in a bucket. */
@@ -899,9 +941,10 @@ public final class MetalShaders implements Destroyable {
         Minecraft minecraft = Minecraft.getInstance();
         float partialTick = minecraft.getDeltaTracker().getGameTimeDeltaPartialTick(false);
         float angle = minecraft.gameRenderer.mainCamera().attributeProbe().getValue(EnvironmentAttributes.SUN_ANGLE, partialTick) * (float)Math.PI / 180.0F;
-        this.skyFrame.set(ValueLayout.JAVA_FLOAT, SOLAR_OFFSET, -(float)Math.sin(angle));
-        this.skyFrame.set(ValueLayout.JAVA_FLOAT, SOLAR_OFFSET + 4, (float)Math.cos(angle));
-        this.skyFrame.set(ValueLayout.JAVA_FLOAT, SOLAR_OFFSET + 8, 0.0F);
+        Vector3f skySun = tiltOrbit(new Vector3f(-(float)Math.sin(angle), (float)Math.cos(angle), 0.0F), ShadowSetting.SUN_ANGLE.current());
+        this.skyFrame.set(ValueLayout.JAVA_FLOAT, SOLAR_OFFSET, skySun.x);
+        this.skyFrame.set(ValueLayout.JAVA_FLOAT, SOLAR_OFFSET + 4, skySun.y);
+        this.skyFrame.set(ValueLayout.JAVA_FLOAT, SOLAR_OFFSET + 8, skySun.z);
         this.skyFrame.set(ValueLayout.JAVA_FLOAT, SOLAR_OFFSET + 12, 1.0F);
         this.skyFrame.set(ValueLayout.JAVA_FLOAT, 116, minecraft.level.getRainLevel(partialTick));
         this.skyFrame.set(ValueLayout.JAVA_FLOAT, LIGHTNING_OFFSET + 12, this.sampleFrame.get(ValueLayout.JAVA_FLOAT, LIGHTNING_OFFSET + 12));
@@ -1122,6 +1165,30 @@ public final class MetalShaders implements Destroyable {
         if (ao != this.ao) {
             this.aoHistoryValid = false;
             this.ao = ao;
+        }
+        boolean taaEnabled = ProjectionJitter.enabled();
+        if (taaEnabled != this.taaActive) {
+            if (this.taa != null) {
+                this.taa.resetHistory();
+            }
+            this.taaActive = taaEnabled;
+        }
+        int targetShadowSize = ShadowSizeSetting.effective(this.quality.shadowSize);
+        if (targetShadowSize != this.shadowSize) {
+            long oldDepth = this.shadowTexture;
+            long oldColor = this.shadowColorTexture;
+            this.shadowTexture = 0L;
+            this.shadowColorTexture = 0L;
+            if (oldDepth != 0L || oldColor != 0L) {
+                this.device.releaseAfterSubmit(() -> {
+                    if (oldDepth != 0L) MetalNative.release(oldDepth);
+                    if (oldColor != 0L) MetalNative.release(oldColor);
+                });
+            }
+            this.shadowSize = targetShadowSize;
+            this.transmissionSize = Math.max(1, targetShadowSize / 2);
+            this.invalidateShadowMaps();
+            this.invalidateHistory();
         }
     }
 
@@ -1667,14 +1734,15 @@ public final class MetalShaders implements Destroyable {
         Vector3f light = this.currentView.transformDirection(new Vector3f(this.previousLight));
         float strength = this.sampleFrame.get(ValueLayout.JAVA_FLOAT, 92) * this.eyeSky;
         boolean moon = this.sampleFrame.get(ValueLayout.JAVA_FLOAT, 360) > 0.5F;
+        float glintScale = WorldSetting.MATERIAL_GLINT.scale();
         this.handFrame.set(ValueLayout.JAVA_FLOAT, 0, 0.95F + 0.6F * light.x + 0.25F * light.y);
         this.handFrame.set(ValueLayout.JAVA_FLOAT, 4, 0.0F);
-        this.handFrame.set(ValueLayout.JAVA_FLOAT, 8, (moon ? 0.35F : 1.0F) * strength * (0.45F + 0.55F * Math.clamp(0.5F - light.z, 0.0F, 1.0F)));
+        this.handFrame.set(ValueLayout.JAVA_FLOAT, 8, (moon ? 0.35F : 1.0F) * strength * (0.45F + 0.55F * Math.clamp(0.5F - light.z, 0.0F, 1.0F)) * glintScale);
         this.handFrame.set(ValueLayout.JAVA_FLOAT, 12, 0.0F);
         this.handFrame.set(ValueLayout.JAVA_FLOAT, 16, moon ? 0.75F : 1.0F);
         this.handFrame.set(ValueLayout.JAVA_FLOAT, 20, moon ? 0.85F : 0.96F);
         this.handFrame.set(ValueLayout.JAVA_FLOAT, 24, moon ? 1.0F : 0.86F);
-        this.handFrame.set(ValueLayout.JAVA_FLOAT, 28, 0.07F);
+        this.handFrame.set(ValueLayout.JAVA_FLOAT, 28, 0.07F * glintScale);
         this.handFrame.set(ValueLayout.JAVA_FLOAT, 32, 1.0F / Math.max(width, 1));
         this.handFrame.set(ValueLayout.JAVA_FLOAT, 36, 1.0F / Math.max(height, 1));
         MetalNative.passSetBytes(enc, FRAME_INDEX, this.handFrame, 48, MetalConst.STAGE_FRAGMENT);
@@ -2150,7 +2218,7 @@ public final class MetalShaders implements Destroyable {
      * history and stretch the render-scale image over the window in one pass, instead of the bilinear + CAS stretch.
      */
     private void temporalUpscale(final long frame, final long source, final long target, final int width, final int height) {
-        if (this.taaUnavailable) {
+        if (this.taaUnavailable || source == target) {
             this.bilinearUpscale(frame, source, target, width, height);
             return;
         }
@@ -2159,10 +2227,18 @@ public final class MetalShaders implements Destroyable {
         }
         if (!this.taa.ensure(this.mainWidth, this.mainHeight, width, height)) {
             this.taaUnavailable = true;
+            taaFailed = true;
             LOGGER.warn("Ciderlight: MetalFX temporal scaler is unavailable for these formats, using the bilinear upscale");
             this.bilinearUpscale(frame, source, target, width, height);
             return;
         }
+        if (!ProjectionJitter.activeThisFrame()) {
+            this.taa.resetHistory();
+        }
+        this.sampleFrame.set(ValueLayout.JAVA_FLOAT, AO_PARAMS_OFFSET + 4, ProjectionJitter.jitterDeltaX());
+        this.sampleFrame.set(ValueLayout.JAVA_FLOAT, AO_PARAMS_OFFSET + 8, ProjectionJitter.jitterDeltaY());
+        this.sampleFrame.set(ValueLayout.JAVA_FLOAT, AO_PARAMS_OFFSET + 12, this.handReactive());
+        this.ensureReactiveTarget();
         this.ensureMotionTexture();
         this.renderMotionVectors(frame);
         if (TAA_DEBUG) {
@@ -2178,6 +2254,27 @@ public final class MetalShaders implements Destroyable {
         }
         this.taa.encode(frame, source, this.mainDepth, this.motionTexture, target, this.reactiveTexture,
             ProjectionJitter.pixelX(), ProjectionJitter.pixelY());
+    }
+
+    /**
+     * Reactive weight for the first-person hand: 0 while the player and arm rest still so held items get full TAA
+     * antialiasing without subpixel crawl, ramping up while swinging, using an item, walking or turning.
+     */
+    private float handReactive() {
+        var player = Minecraft.getInstance().player;
+        if (player == null) {
+            return 0.0F;
+        }
+        if (player.isSwinging() || player.isUsingItem()) {
+            return 0.9F;
+        }
+        float armSway = Math.abs(player.getYRot() - player.yBob) + Math.abs(player.getXRot() - player.xBob)
+            + Math.abs(player.yBob - player.yBobO) + Math.abs(player.xBob - player.xBobO);
+        float dx = this.sampleFrame.get(ValueLayout.JAVA_FLOAT, 464);
+        float dy = this.sampleFrame.get(ValueLayout.JAVA_FLOAT, 468);
+        float dz = this.sampleFrame.get(ValueLayout.JAVA_FLOAT, 472);
+        float moveSpeed = (float)Math.sqrt(dx * dx + dy * dy + dz * dz) / Math.max(this.frameTimeDelta, 0.001F);
+        return Math.clamp(Math.max(armSway * 0.5F, moveSpeed * 0.25F), 0.0F, 0.85F);
     }
 
     /** A render-scale RG16Float target for this frame's motion vectors, rebuilt when the render scale changes. */
@@ -2201,16 +2298,22 @@ public final class MetalShaders implements Destroyable {
 
     private void renderMotionVectors(final long frame) {
         if (this.motionState == 0L) {
-            this.motionState = this.fullscreenState("motion_vector_fragment", MetalConst.MOTION_FORMAT, "motion vectors");
+            this.motionState = this.built(
+                "Ciderlight motion vectors",
+                this.fullscreen2("motion_vector_fragment", MetalConst.MOTION_FORMAT, COVERAGE_FORMAT, "Ciderlight motion vectors")
+            );
         }
         this.ensureZeroTargets(frame);
+        long handDepth = ProjectionJitter.handDepthHandle(this.mainWidth, this.mainHeight);
         MetalNative.profileLabel("motion vectors");
-        long enc = MetalNative.passBeginOverwrite(frame, new long[]{this.motionTexture}, this.mainWidth, this.mainHeight);
+        long enc = MetalNative.passBegin(frame, new long[]{this.motionTexture, this.reactiveTexture}, new int[]{0, 0}, 0, new float[4],
+            0L, 0, false, 0.0, this.mainWidth, this.mainHeight);
         MetalNative.passSetPipeline(enc, this.motionState, 0L, false, false, 0.0F, 0.0F);
         MetalNative.passSetBytes(enc, 0, this.sampleFrame, FRAME_BYTES, BOTH);
         MetalNative.passSetTexture(enc, 0, this.mainDepth, 0L, MetalConst.STAGE_FRAGMENT);
         MetalNative.passSetTexture(enc, 1, this.vegetationMotionValid ? this.vegetationMotionTexture : this.zeroMotionTexture, 0L, MetalConst.STAGE_FRAGMENT);
         MetalNative.passSetTexture(enc, 2, this.vegetationMotionValid ? this.vegetationCoverageTexture : this.zeroCoverageTexture, 0L, MetalConst.STAGE_FRAGMENT);
+        MetalNative.passSetTexture(enc, 3, handDepth != 0L ? handDepth : this.zeroDepthTexture, 0L, MetalConst.STAGE_FRAGMENT);
         MetalNative.passDraw(enc, MetalConst.PRIM_TRIANGLES, 0, 3, 1, 0);
         MetalNative.passEnd(enc);
     }
@@ -2245,10 +2348,13 @@ public final class MetalShaders implements Destroyable {
             }
             return;
         }
+        if (this.mainReadDepthState == 0L) {
+            this.mainReadDepthState = this.device.depthState(CompareOp.GREATER_THAN_OR_EQUAL.ordinal(), false);
+        }
         MetalNative.profileLabel("vegetation motion");
         long enc = MetalNative.passBegin(frame, new long[]{this.vegetationMotionTexture, this.vegetationCoverageTexture}, new int[]{0, 0}, 3,
-            new float[]{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F}, 0L, 0, false, 0.0, this.mainWidth, this.mainHeight);
-        MetalNative.passSetPipeline(enc, state, 0L, false, false, 0.0F, 0.0F);
+            new float[]{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F}, this.mainDepth, 0, false, 0.0, this.mainWidth, this.mainHeight);
+        MetalNative.passSetPipeline(enc, state, this.mainReadDepthState, false, false, 2.0F, 2.0F);
         MetalNative.passSetBytes(enc, FRAME_INDEX, this.sampleFrame, FRAME_BYTES, MetalConst.STAGE_VERTEX);
         MetalNative.passSetBuffer(enc, FOLIAGE_INDEX, this.foliageBuffer(), 0L, MetalConst.STAGE_VERTEX);
         MetalNative.passSetVertexBuffer(enc, 0, cutout.instanceBuffer(), cutout.instanceOffset());
@@ -2330,8 +2436,9 @@ public final class MetalShaders implements Destroyable {
         }
         this.zeroMotionTexture = MetalNative.textureCreate(this.device.context(), MetalConst.MOTION_FORMAT, 1, 1, 1, 1, 4 | 8);
         this.zeroCoverageTexture = MetalNative.textureCreate(this.device.context(), COVERAGE_FORMAT, 1, 1, 1, 1, 4 | 8);
+        this.zeroDepthTexture = MetalNative.textureCreate(this.device.context(), DEPTH_FORMAT, 1, 1, 1, 1, 4 | 8);
         long enc = MetalNative.passBegin(frame, new long[]{this.zeroMotionTexture, this.zeroCoverageTexture}, new int[]{0, 0}, 3,
-            new float[]{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F}, 0L, 0, false, 0.0, 1, 1);
+            new float[]{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F}, this.zeroDepthTexture, 0, true, 0.0, 1, 1);
         MetalNative.passEnd(enc);
     }
 
@@ -2390,7 +2497,7 @@ public final class MetalShaders implements Destroyable {
         for (int k = 0; k < 6; k++) {
             d[p++] = 0;
         }
-        d[p++] = -1; // no depth attachment
+        d[p++] = DEPTH_FORMAT; // depth-tested read-only against mainDepth so occluded plants never bleed through walls
         d[p] = primitive;
         return d;
     }
@@ -2657,7 +2764,7 @@ public final class MetalShaders implements Destroyable {
      * the render distance: terrain the player can see shadows the fog in front of it. Its chunk sections are casters.
      */
     private void updateFarShadowArea(final float fogRange) {
-        float radius = Math.max(SHADOW_RADIUS, fogRange + 16.0F);
+        float radius = Math.max(shadowRadius(), fogRange + 16.0F);
         if (Math.abs(radius - this.farShadowRadius) <= 0.5F) {
             return;
         }
@@ -2934,9 +3041,10 @@ public final class MetalShaders implements Destroyable {
             float degToRad = (float)Math.PI / 180.0F;
             // Same rotation the sky renderer applies to the sun and moon quads: Y by -90 degrees, then X by the angle.
             float sunAngle = probe.getValue(EnvironmentAttributes.SUN_ANGLE, partialTick) * degToRad;
-            sun.set(-(float)Math.sin(sunAngle), (float)Math.cos(sunAngle), 0.0F).normalize();
+            int sunTilt = ShadowSetting.SUN_ANGLE.current();
+            tiltOrbit(sun.set(-(float)Math.sin(sunAngle), (float)Math.cos(sunAngle), 0.0F), sunTilt).normalize();
             float moonAngle = probe.getValue(EnvironmentAttributes.MOON_ANGLE, partialTick) * degToRad;
-            Vector3f moonDir = new Vector3f(-(float)Math.sin(moonAngle), (float)Math.cos(moonAngle), 0.0F).normalize();
+            Vector3f moonDir = tiltOrbit(new Vector3f(-(float)Math.sin(moonAngle), (float)Math.cos(moonAngle), 0.0F), sunTilt).normalize();
             MoonPhase phase = probe.getValue(EnvironmentAttributes.MOON_PHASE, partialTick);
             moonLight = DimensionType.MOON_BRIGHTNESS_PER_PHASE[phase.index() % DimensionType.MOON_BRIGHTNESS_PER_PHASE.length];
             rain = level.getRainLevel(partialTick);
@@ -2961,7 +3069,7 @@ public final class MetalShaders implements Destroyable {
                     light.normalize();
                 }
                 strength = smoothstep(-0.12F, -0.06F, sun.y);
-                golden = (1.0F - smoothstep(0.05F, 0.45F, sun.y)) * strength;
+                golden = Math.clamp((1.0F - smoothstep(0.05F, 0.45F, sun.y)) * strength * WorldSetting.GOLDEN_HOUR.scale(), 0.0F, 1.5F);
                 // Vanilla dims the sky light long before sunset: to about a third by the time the sun touches the
                 // horizon. It is held near daylight instead for as long as the sun lights the world.
                 float vanillaSky = Math.clamp(2.0F * sun.y + 0.2F, 0.0F, 1.0F) * 0.8F + 0.2F;
@@ -2988,7 +3096,7 @@ public final class MetalShaders implements Destroyable {
             surfaceSky = level.getLightEngine().getLayerListener(LightLayer.SKY).getLightValue(pos) / 15.0F;
             float partialTick = minecraft.getDeltaTracker().getGameTimeDeltaPartialTick(false);
             float waterRange = camera.attributeProbe().getValue(EnvironmentAttributes.WATER_FOG_END_DISTANCE, partialTick);
-            waterDensity = Math.clamp(96.0F / Math.max(waterRange, 1.0F), 0.5F, 3.0F);
+            waterDensity = Math.clamp(96.0F / Math.max(waterRange, 1.0F), 0.5F, 3.0F) * WaterSetting.UNDERWATER_FOG.scale();
             if (camera.entity() instanceof LivingEntity living && living.hasEffect(MobEffects.NIGHT_VISION)) waterDensity *= 0.6F;
         }
         this.sunActive = strength > 0.0F;
@@ -3030,7 +3138,7 @@ public final class MetalShaders implements Destroyable {
             darkness = 0.45F;
         }
         // Night sky light is pulled well below vanilla so block light stands out.
-        float nightSky = lerp(0.9F, 1.0F, sunVis) * duskLift;
+        float nightSky = lerp(0.9F, 1.0F, sunVis) * duskLift * lerp(LightSetting.NIGHT_BRIGHTNESS.scale(), 1.0F, sunVis);
 
         // Light on surfaces: a warm direct sun on top of blue light from the open sky. The sun is about two and a half
         // times as bright as the sky light in shade, so sunlit faces stand out clearly from shaded ones; a low sun is
@@ -3061,10 +3169,11 @@ public final class MetalShaders implements Destroyable {
 
         // Shadow volume centred on the camera, snapped to whole shadow-map texels in the light's view so shadow edges
         // (on the ground and in the volumetric fog) stay put as the player walks instead of crawling.
-        Vec3 anchor = texelSnappedAnchor(cameraPos, light, SHADOW_RADIUS, this.shadowSize);
+        float shadowRadius = shadowRadius();
+        Vec3 anchor = texelSnappedAnchor(cameraPos, light, shadowRadius, this.shadowSize);
         Matrix4f shadow = new Matrix4f()
-            .setOrtho(-SHADOW_RADIUS, SHADOW_RADIUS, -SHADOW_RADIUS, SHADOW_RADIUS, 0.0F, SHADOW_RADIUS * 4.0F, true)
-            .lookAt(light.x * SHADOW_RADIUS * 2.0F, light.y * SHADOW_RADIUS * 2.0F, light.z * SHADOW_RADIUS * 2.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F);
+            .setOrtho(-shadowRadius, shadowRadius, -shadowRadius, shadowRadius, 0.0F, shadowRadius * 4.0F, true)
+            .lookAt(light.x * shadowRadius * 2.0F, light.y * shadowRadius * 2.0F, light.z * shadowRadius * 2.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F);
 
         // Jitter raster coverage by up to an eighth of a texel. Reprojected visibility history integrates the
         // sub-texel samples, so a slowly moving edge need not wait for a whole shadow texel to change. A wider
@@ -3142,6 +3251,26 @@ public final class MetalShaders implements Destroyable {
             seg.set(ValueLayout.JAVA_FLOAT, FOG_TUNING_OFFSET + 4, FogSetting.SHAFTS.scale());
             seg.set(ValueLayout.JAVA_FLOAT, FOG_TUNING_OFFSET + 8, FogSetting.HEIGHT.scale());
             seg.set(ValueLayout.JAVA_FLOAT, FOG_TUNING_OFFSET + 12, FogSetting.REACH.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, COLOR_TUNING_OFFSET, LightSetting.CONTRAST.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, COLOR_TUNING_OFFSET + 4, LightSetting.COLOR_TEMP.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, COLOR_TUNING_OFFSET + 8, LightSetting.VIGNETTE.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, COLOR_TUNING_OFFSET + 12, Math.clamp(0.6F * LightSetting.SHARPNESS.scale(), 0.0F, 1.0F));
+            seg.set(ValueLayout.JAVA_FLOAT, LIGHT_EXTRA_OFFSET, LightSetting.TORCH_WARMTH.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, LIGHT_EXTRA_OFFSET + 4, LightSetting.CAVE_LIGHT.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, LIGHT_EXTRA_OFFSET + 8, WorldSetting.EMISSIVE_STRENGTH.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, LIGHT_EXTRA_OFFSET + 12, WorldSetting.MATERIAL_GLINT.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, SHADOW_TUNING_OFFSET, ShadowSetting.SOFTNESS.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, SHADOW_TUNING_OFFSET + 4, ShadowSetting.CLOUD_SHADOWS.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, SHADOW_TUNING_OFFSET + 8, ShadowSetting.AO_STRENGTH.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, SHADOW_TUNING_OFFSET + 12, WorldSetting.AERIAL_PERSPECTIVE.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, WATER_TUNING_OFFSET, WaterSetting.CLARITY.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, WATER_TUNING_OFFSET + 4, WaterSetting.REFLECTION.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, WATER_TUNING_OFFSET + 8, WaterSetting.WAVE_STRENGTH.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, WATER_TUNING_OFFSET + 12, WaterSetting.WAVE_SPEED.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, WORLD_TUNING_OFFSET, WaterSetting.CAUSTICS.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, WORLD_TUNING_OFFSET + 4, WaterSetting.FOAM.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, WORLD_TUNING_OFFSET + 8, WorldSetting.WAVING_STRENGTH.scale());
+            seg.set(ValueLayout.JAVA_FLOAT, WORLD_TUNING_OFFSET + 12, WorldSetting.WAVING_SPEED.scale());
         }
         // cameraPos.w: the cloud base above the camera; with no clouds in the map nothing is under them.
         this.sampleFrame.set(ValueLayout.JAVA_FLOAT, 348, Double.isNaN(this.cloudBase) ? -1.0e9F : (float)(this.cloudBase - cameraPos.y));
@@ -3198,13 +3327,14 @@ public final class MetalShaders implements Destroyable {
             }
         }
         this.heldLightEased = eased;
+        float heldLightScale = LightSetting.HELD_LIGHT.scale();
         for (int i = 0; i < HELD_LIGHTS; i++) {
-            boolean lit = i < heldLights;
+            boolean lit = i < heldLights && heldLightScale > 0.0F;
             int offset = HELD_LIGHT_OFFSET + i * 16;
             this.sampleFrame.set(ValueLayout.JAVA_FLOAT, offset, lit ? (float)(heldLightPos[i].x - cameraPos.x) : 0.0F);
             this.sampleFrame.set(ValueLayout.JAVA_FLOAT, offset + 4, lit ? (float)(heldLightPos[i].y - cameraPos.y) : 0.0F);
             this.sampleFrame.set(ValueLayout.JAVA_FLOAT, offset + 8, lit ? (float)(heldLightPos[i].z - cameraPos.z) : 0.0F);
-            this.sampleFrame.set(ValueLayout.JAVA_FLOAT, offset + 12, lit ? heldLightLevel[i] / 15.0F : 0.0F);
+            this.sampleFrame.set(ValueLayout.JAVA_FLOAT, offset + 12, lit ? (heldLightLevel[i] / 15.0F) * heldLightScale : 0.0F);
         }
         // Explosions light the world for a moment (ExplosionLights): a burst is queued at every blast centre, so TNT,
         // creepers and the rest light the ground and walls even though their entity is already gone. A burning fuse
@@ -3320,6 +3450,18 @@ public final class MetalShaders implements Destroyable {
         seg.set(ValueLayout.JAVA_FLOAT, 124, shadowsValid ? 1.0F : 0.0F);
     }
 
+    /** Tilts the sun/moon orbital plane around the east-west axis so noon shadows cast diagonally. */
+    private static Vector3f tiltOrbit(final Vector3f dir, final int degrees) {
+        if (degrees == 0) {
+            return dir;
+        }
+        float rad = degrees * (float)Math.PI / 180.0F;
+        float cos = (float)Math.cos(rad);
+        float sin = (float)Math.sin(rad);
+        float y = dir.y;
+        return dir.set(dir.x, y * cos, y * sin);
+    }
+
     private static float smoothstep(final float a, final float b, final float x) {
         float t = Math.clamp((x - a) / (b - a), 0.0F, 1.0F);
         return t * t * (3.0F - 2.0F * t);
@@ -3353,7 +3495,8 @@ public final class MetalShaders implements Destroyable {
             this.translucentShadowHistoryTextures[0], this.translucentShadowHistoryTextures[1],
             this.foliageBuffer, this.emissiveBuffer, this.cloudMapTexture, this.frameConstantsTexture, this.lightningShadowTexture, this.handSpriteBuffer, this.airNoiseTexture,
             this.aoRawTexture, this.aoTextures[0], this.aoTextures[1], this.motionTexture, this.vegetationMotionTexture,
-            this.vegetationCoverageTexture, this.zeroMotionTexture, this.zeroCoverageTexture, this.reactiveTexture));
+            this.vegetationCoverageTexture, this.zeroMotionTexture, this.zeroCoverageTexture, this.zeroDepthTexture,
+            this.reactiveTexture));
         for (long handle : handles) {
             if (handle != 0L) {
                 MetalNative.release(handle);
@@ -3365,5 +3508,7 @@ public final class MetalShaders implements Destroyable {
     static void resetSharedState() {
         castersWanted = false;
         casterView = null;
+        taaFailed = false;
+        ProjectionJitter.reset();
     }
 }

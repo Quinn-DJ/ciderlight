@@ -321,7 +321,7 @@ fragment float4 terrain_fragment(VertexOut in [[stage_in]],
             float3 h = normalize(lightDir - V);
             float ndoth = saturate(dot(n, h));
             glisten = frame.sunColor.rgb * vis * (pow(ndoth, 64.0) * 1.0 + pow(ndoth, 8.0) * 0.12) * lightStrength;
-            glisten *= mix(albedo.rgb, float3(1.0), pow(1.0 - saturate(dot(-V, h)), 5.0)) * 1.2;
+            glisten *= mix(albedo.rgb, float3(1.0), pow(1.0 - saturate(dot(-V, h)), 5.0)) * (1.2 * frame.lightExtra.w);
         }
         // The sun crosses the sky from east to west, so east and west faces catch it most squarely of the walls:
         // a little extra keeps a lit wall from reading as merely grey.
@@ -344,13 +344,15 @@ fragment float4 terrain_fragment(VertexOut in [[stage_in]],
     float3 sky = skyAmbient + skyScale * sunLight;
 
     // Block light (torch_light), washed out under direct daylight.
-    float3 blockTerm = float3(1.0, 0.66, 0.30) * torch_light(blockL) * frame.lightTuning.y * faceShade;
+    float3 blockTerm = torch_color(frame.lightExtra.x) * torch_light(blockL) * frame.lightTuning.y * faceShade;
     // Under open daylight block light mostly disappears, as it does outdoors in real life.
     float daylight = skyL * skyL * frame.lightParams.x;
     blockTerm *= 1.0 - 0.8 * daylight * (0.6 + 0.4 * dot(direct, float3(0.333)));
 
     // A little cool ambient so caves and night shadows never go fully black (scales with the brightness option).
-    float3 ambient = floorL * float3(1.0, 1.05, 1.2) * faceShade * frame.lightTuning.x;
+    // Cave Light only scales areas with little or no sky light, leaving outdoor day/night surfaces untouched.
+    float caveMask = 1.0 - smoothstep(0.0, 0.25, skyL);
+    float3 ambient = floorL * float3(1.0, 1.05, 1.2) * faceShade * frame.lightTuning.x * mix(1.0, frame.lightExtra.y, caveMask);
     float3 light = ambient + sky + blockTerm;
     // An explosion lights what is around it (burst_light in frame.metal).
     light += burst_light(frame, in.worldPos, viewN);
@@ -389,7 +391,7 @@ fragment float4 terrain_fragment(VertexOut in [[stage_in]],
     // Flames are light sources: drawn at full brightness, unshaded, whatever the light around them. Every emitter
     // sits in its own block light, so the sprite lookup is skipped everywhere else.
     if (in.light.x >= 112.0) {
-        color.rgb = mix(color.rgb, texel.rgb * 1.25, flame_emission(spriteMap, in.uv0, texel.rgb));
+        color.rgb = mix(color.rgb, texel.rgb * (1.25 * frame.lightExtra.z), flame_emission(spriteMap, in.uv0, texel.rgb));
     }
 #endif
 
@@ -429,9 +431,9 @@ fragment float4 terrain_fragment(VertexOut in [[stage_in]],
             float cosView = saturate(dot(-V, n));
 
             // --- wave normal ---
-            WaterFace waves = water_face_waves(absPos, n, t, footprint, rain);
+            WaterFace waves = water_face_waves(absPos, n, t * frame.waterTuning.w, footprint, rain);
             // Flatter at grazing angles, where steep normals would point into the water.
-            float3 nn = normalize(n + waves.tilt * (0.3 + 0.7 * cosView));
+            float3 nn = normalize(n + waves.tilt * ((0.3 + 0.7 * cosView) * frame.waterTuning.z));
 
             // --- thickness of water behind this pixel, from the opaque depth snapshot ---
             float2 depthCoef = reflection_depth_coefficients(vp);
@@ -490,8 +492,9 @@ fragment float4 terrain_fragment(VertexOut in [[stage_in]],
             }
             bool endsFirst = (behind.a < 0.002 || layered > 0.5 || behindW > 1e4) && kind != SPRITE_WATER_GLASS;
             th = mix(th, leaving ? 0.0 : (endsFirst ? 2.0 : max(th, 2.0)), side);
-            float3 transmittance = exp(-water_absorption(in.color.rgb) * th);
-            float murk = 1.0 - exp(-th * 0.075);
+            float clarity = max(frame.waterTuning.x, 0.25);
+            float3 transmittance = exp(-water_absorption(in.color.rgb) * (th / clarity));
+            float murk = 1.0 - exp(-th * (0.075 / clarity));
             // Scattered light from deep water: the biome hue pulled towards teal, with only a trace of the vanilla
             // texture's pattern so the surface reads as water rather than as a tiled sprite.
             float texDetail = mix(1.0, dot(texel.rgb, float3(0.3333)) / 0.62, 0.2);
@@ -505,7 +508,7 @@ fragment float4 terrain_fragment(VertexOut in [[stage_in]],
             float edge = (1.0 - smoothstep(0.0, 0.3, vertical)) * (behindW < 1e4 ? 1.0 : 0.0) * smoothstep(0.6, 0.85, n.y);
             float foamNoise = water_noise(absPos.xz * 2.3 + float2(t * 0.21, -t * 0.13)).x * 0.6
                             + water_noise(absPos.xz * 5.7 - float2(t * 0.37, t * 0.29)).x * 0.4;
-            float foam = edge * edge * smoothstep(0.4, 0.95, foamNoise + edge * 0.3) * 0.32;
+            float foam = saturate(edge * edge * smoothstep(0.4, 0.95, foamNoise + edge * 0.3) * 0.32 * frame.worldTuning.y);
 
             // --- reflection ---
             float3 R = reflect(V, nn);
@@ -564,7 +567,7 @@ fragment float4 terrain_fragment(VertexOut in [[stage_in]],
                     reflColor = mix(reflColor, opaqueColor.sample(nearestClamp, hit.uv).rgb, hit.confidence * traced);
                 }
             }
-            float fresnel = mirror * (1.0 - foam);
+            float fresnel = saturate(mirror * frame.waterTuning.y) * (1.0 - foam);
 
             // --- sun / moon glint, only where the surface is in direct light ---
             float3 glint = float3(0.0);
@@ -574,7 +577,7 @@ fragment float4 terrain_fragment(VertexOut in [[stage_in]],
                 // Detail filtered out at a distance becomes roughness, so far glitter spreads instead of vanishing.
                 float roughness = sqrt(0.0025 + 2.0 * waves.variance) + 0.12 * rain;
                 glint = water_ggx(nn, -V, L, roughness, 0.02) * frame.sunColor.rgb * sunVis * lightStrength
-                      * smoothstep(0.0, 0.06, L.y) * (moon ? 0.35 : 0.8) * (1.0 - 0.75 * overcast) * (1.0 - foam);
+                      * smoothstep(0.0, 0.06, L.y) * (moon ? 0.35 : 0.8) * (1.0 - 0.75 * overcast) * (1.0 - foam) * frame.lightExtra.w;
             }
 
             float3 foamColor = light * float3(0.86, 0.9, 0.92) + frame.sunColor.rgb * sunVis * lightStrength * 0.15;
@@ -593,7 +596,7 @@ fragment float4 terrain_fragment(VertexOut in [[stage_in]],
         float2 emissivePixel = 1.0 / float2(terrain.TextureSize);
         float2 emissiveUv = in.uv0 + emissiveCell.xy;
         float4 emissive = atlas.sample(atlasSampler, (floor(emissiveUv / emissivePixel) + 0.5) * emissivePixel, level(0.0));
-        color.rgb = mix(color.rgb, emissive.rgb, emissive.a);
+        color.rgb = mix(color.rgb, emissive.rgb * frame.lightExtra.z, emissive.a);
     }
 
     float f = max(fog_value(in.sphericalDistance, fog.FogEnvironmentalStart, fog.FogEnvironmentalEnd),
@@ -711,14 +714,15 @@ vertex MotionOut motion_vertex(VertexIn in [[stage_in]],
     float4 cur = frame.viewProj * float4(now, 1.0);
     float4 prev = frame.prevViewProj * float4(before + frame.cameraDelta.xyz, 1.0);
     out.position = cur;
+    out.position.y = -out.position.y; // match the backend's GL-style render target layout
     out.uv0 = v.UV0;
     out.motion = float2(0.0);
     if (cur.w > 0.0 && prev.w > 0.0) {
         float2 curUv = cur.xy / cur.w * 0.5 + 0.5;
         float2 prevUv = prev.xy / prev.w * 0.5 + 0.5;
         float2 size = float2(frame.finalParams.y, frame.finalParams.z);
-        // uv is y up; MetalFX wants pixels, y down.
-        out.motion = float2((prevUv.x - curUv.x) * size.x, (curUv.y - prevUv.y) * size.y);
+        // Render targets sit in flipped GL row order, so uv.y already grows with Metal texture row y.
+        out.motion = (prevUv - curUv) * size;
     }
     out.coverage = foliage_vertex_kind(v.UV0, vertexId, in.BufferStartOffsets, terrainVertexBuffer, foliage) != FOLIAGE_NONE ? 1.0 : 0.0;
     return out;
