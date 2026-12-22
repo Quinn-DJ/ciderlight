@@ -58,15 +58,25 @@ static float3 shadow_transmission(texture2d<float> colorMap, float2 uv, float re
 constant float CLOUD_SHADOW_RADIUS_TEXELS = 28.0; // in shadow-map texels
 
 static float cloud_shadow(constant FrameData &frame, texture2d<float> cloudMap, float2 uv, float height) {
-    if (height >= frame.cameraPos.w) {
+    if (height >= frame.cameraPos.w || frame.shadowTuning.y <= 0.001) {
         return 1.0;
     }
     constexpr sampler linear(address::clamp_to_edge, filter::linear);
+    float2 r = float2(frame.params.z * CLOUD_SHADOW_RADIUS_TEXELS);
+#ifdef MC_QUALITY_LOW
+    // Cloud shadows are ~3 blocks wide and soft: 4 symmetric taps match 8 visually at half the texture fetches.
+    float sum = cloudMap.sample(linear, uv + SHADOW_TAPS[1] * r, level(0)).r
+              + cloudMap.sample(linear, uv + SHADOW_TAPS[4] * r, level(0)).r
+              + cloudMap.sample(linear, uv + SHADOW_TAPS[6] * r, level(0)).r
+              + cloudMap.sample(linear, uv + SHADOW_TAPS[10] * r, level(0)).r;
+    return saturate(mix(1.0, sum * 0.25, frame.shadowTuning.y));
+#else
     float sum = 0.0;
     for (int i = 0; i < 8; i++) {
-        sum += cloudMap.sample(linear, uv + SHADOW_TAPS[i] * frame.params.z * CLOUD_SHADOW_RADIUS_TEXELS, level(0)).r;
+        sum += cloudMap.sample(linear, uv + SHADOW_TAPS[i] * r, level(0)).r;
     }
     return saturate(mix(1.0, sum / 8.0, frame.shadowTuning.y));
+#endif
 }
 
 // One tap of the cloud map at a camera-relative point, for volumes (fog, water) that integrate many points.
@@ -97,12 +107,21 @@ static float3 shadow_visibility(constant FrameData &frame, depth2d<float> shadow
               + shadowMap.sample_compare(shadowSampler, uv + SHADOW_TAPS[10] * radius, z);
     float visibility = sum * 0.25;
     if (sum > 0.0 && sum < 4.0) {
+#ifdef MC_QUALITY_LOW
+        // 8 taps total on Low (4 probe + 4 fill); shadow_temporal converges the soft penumbra across frames.
+        sum += shadowMap.sample_compare(shadowSampler, uv + SHADOW_TAPS[0] * radius, z)
+             + shadowMap.sample_compare(shadowSampler, uv + SHADOW_TAPS[2] * radius, z)
+             + shadowMap.sample_compare(shadowSampler, uv + SHADOW_TAPS[5] * radius, z)
+             + shadowMap.sample_compare(shadowSampler, uv + SHADOW_TAPS[9] * radius, z);
+        visibility = sum * 0.125;
+#else
         for (int i = 0; i < 12; i++) {
             if (i != 1 && i != 4 && i != 6 && i != 10) {
                 sum += shadowMap.sample_compare(shadowSampler, uv + SHADOW_TAPS[i] * radius, z);
             }
         }
         visibility = sum / 12.0;
+#endif
     }
     // Fully shadowed: no glass or cloud tint to look up.
     float3 transmission = visibility > 0.0 ? shadow_transmission(shadowColor, uv, z) * cloud_shadow(frame, cloudMap, uv, worldPos.y) : float3(1.0);

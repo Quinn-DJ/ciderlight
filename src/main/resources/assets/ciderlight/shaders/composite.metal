@@ -14,8 +14,8 @@ using namespace metal;
 #ifdef MC_QUALITY_LOW
 constant int AIR_STEPS = 16;
 constant int WATER_STEPS = 16;
-constant int SHAFT_STEPS = 12;
-constant float SHAFT_DECAY = 0.9216; // 0.96 squared: the same falloff towards the sun in half the samples
+constant int SHAFT_STEPS = 8;
+constant float SHAFT_DECAY = 0.884736; // 0.96 cubed: the same falloff towards the sun in a third of the samples
 #else
 constant int AIR_STEPS = 24;
 constant int WATER_STEPS = 24;

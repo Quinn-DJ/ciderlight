@@ -399,11 +399,14 @@ public final class MetalShaders implements Destroyable {
     /** The matrix and anchor the back pair is drawn with, fixed for all its strips. */
     private final Matrix4f farPendingMatrix = new Matrix4f();
     private Vec3 farPendingAnchor = Vec3.ZERO;
+    private final Vector3f farPendingLight = new Vector3f();
     /** For culling a strip's chunk sections: the matrix of the strip alone, with farRenderFrame's offsets. */
     private final MemorySegment farCullFrame = Arena.global().allocate(FRAME_BYTES, 16);
     private boolean farShadowValid;
     private final Matrix4f lastFarShadowMatrix = new Matrix4f();
     private Vec3 lastFarShadowAnchor = Vec3.ZERO;
+    private final Vector3f lastFarShadowLight = new Vector3f();
+    private int farShadowAge;
     private float previousFogRange;
     /** The distant fog shadow map covers the fog's whole range, which follows the render distance (updateFarShadowArea). */
     private float farShadowRadius;
@@ -1414,7 +1417,7 @@ public final class MetalShaders implements Destroyable {
             LIGHTNING_SHADOW_SIZE, LIGHTNING_SHADOW_SIZE);
         MetalNative.passSetBytes(enc, FRAME_INDEX, this.lightningRenderFrame, FRAME_BYTES, MetalConst.STAGE_VERTEX);
         MetalNative.passSetBuffer(enc, FOLIAGE_INDEX, this.foliageBuffer(), 0L, MetalConst.STAGE_VERTEX);
-        this.drawOpaqueShadowCasters(enc, idx, null); // a perspective map: every section is drawn
+        this.drawOpaqueShadowCasters(enc, idx, null, true); // a perspective map: every section is drawn
         MetalNative.passEnd(enc);
         this.lightningShadowMatrix.set(matrix);
         this.lightningShadowEye = eye;
@@ -2573,7 +2576,7 @@ public final class MetalShaders implements Destroyable {
         MetalNative.passSetBytes(enc, FRAME_INDEX, this.renderFrame, FRAME_BYTES, MetalConst.STAGE_VERTEX);
         MetalNative.passSetBuffer(enc, FOLIAGE_INDEX, this.foliageBuffer(), 0L, MetalConst.STAGE_VERTEX);
 
-        this.drawOpaqueShadowCasters(enc, idx, this.renderFrame);
+        this.drawOpaqueShadowCasters(enc, idx, this.renderFrame, true);
         MetalNative.passEnd(enc);
 
         // Clouds shade the near map's area through the cloud map; only the far map (fog) keeps them in its tint.
@@ -2707,7 +2710,7 @@ public final class MetalShaders implements Destroyable {
         }
     }
 
-    private void drawOpaqueShadowCasters(final long enc, final int[] idx, @Nullable final MemorySegment uniforms) {
+    private void drawOpaqueShadowCasters(final long enc, final int[] idx, @Nullable final MemorySegment uniforms, final boolean includeEntities) {
         int currentKind = -1;
         for (TerrainDraw draw : this.terrainDraws) {
             if (draw.kind() == PipelineFlags.KIND_TRANSLUCENT) {
@@ -2726,6 +2729,9 @@ public final class MetalShaders implements Destroyable {
             this.drawShadowSections(enc, draw, uniforms);
         }
 
+        if (!includeEntities) {
+            return;
+        }
         long currentState = 0L;
         for (EntityDraw draw : this.entityDraws) {
             if (draw.particle() || draw.emissive()) {
@@ -2811,6 +2817,15 @@ public final class MetalShaders implements Destroyable {
             return;
         }
         if (this.farStrip < 0) {
+            // Only start a new 4-strip rebuild when the camera has moved >8 blocks, the sun has turned, or 60 frames
+            // have elapsed (catching distant chunk loads / block edits). Avoids redrawing the whole render distance
+            // every 4 frames while standing still or moving locally.
+            Vec3 camera = Minecraft.getInstance().gameRenderer.mainCamera().position();
+            boolean moved = camera.distanceToSqr(this.lastFarShadowAnchor) > 64.0;
+            boolean lightTurned = this.lastFarShadowLight.dot(this.previousLight) < 0.9999F;
+            if (!moved && !lightTurned && ++this.farShadowAge < 60) {
+                return;
+            }
             this.startFarShadowMap();
         }
         this.drawFarShadowStrip(frame, this.farStrip);
@@ -2824,6 +2839,7 @@ public final class MetalShaders implements Destroyable {
         Vector3f light = this.previousLight;
         float radius = this.farShadowRadius;
         this.farPendingAnchor = texelSnappedAnchor(camera, light, radius, this.farShadowSize);
+        this.farPendingLight.set(light);
         this.farPendingMatrix.setOrtho(-radius, radius, -radius, radius, 0.0F, radius * 4.0F, true)
             .lookAt(light.x * radius * 2, light.y * radius * 2, light.z * radius * 2, 0, 0, 0, 0, 0, 1);
         this.farStrip = 0;
@@ -2851,7 +2867,7 @@ public final class MetalShaders implements Destroyable {
         MetalNative.passSetDepthClamp(enc, true);
         MetalNative.passSetBytes(enc, FRAME_INDEX, this.farRenderFrame, FRAME_BYTES, MetalConst.STAGE_VERTEX);
         MetalNative.passSetBuffer(enc, FOLIAGE_INDEX, this.foliageBuffer(), 0L, MetalConst.STAGE_VERTEX);
-        this.drawOpaqueShadowCasters(enc, this.uniformIndices, this.farCullFrame);
+        this.drawOpaqueShadowCasters(enc, this.uniformIndices, this.farCullFrame, false);
         MetalNative.passEnd(enc);
         this.renderShadowTransmission(frame, this.farShadowTexture(back), this.farShadowColorTexture(back), size / 2, this.farRenderFrame, this.farCullFrame,
             this.uniformIndices, true, strip);
@@ -2861,6 +2877,8 @@ public final class MetalShaders implements Destroyable {
         this.farFront = 1 - this.farFront;
         this.lastFarShadowMatrix.set(this.farPendingMatrix);
         this.lastFarShadowAnchor = this.farPendingAnchor;
+        this.lastFarShadowLight.set(this.farPendingLight);
+        this.farShadowAge = 0;
         this.farShadowValid = true;
         this.farStrip = -1;
     }
