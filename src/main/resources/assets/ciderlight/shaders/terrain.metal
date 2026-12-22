@@ -121,7 +121,7 @@ static float3 camera_relative(VertexIn in, PulledVertex v, constant Globals &g) 
 static float3 swayed_position_at(VertexIn in, PulledVertex v, constant Globals &g, constant FrameData &frame, uint vertexId,
                                  texture_buffer<uint, access::read> terrainVertexBuffer, const device uchar *foliage, float time) {
     float3 pos = camera_relative(in, v, g);
-    return pos + foliage_offset_at(in.ChunkPosition, v.position, length(pos), v.UV0, v.UV2.y, vertexId,
+    return pos + foliage_offset_at(in.ChunkPosition, v, length(pos), vertexId,
                                    in.BufferStartOffsets, terrainVertexBuffer, foliage, frame, time);
 }
 
@@ -143,15 +143,15 @@ vertex VertexOut terrain_vertex(VertexIn in [[stage_in]],
     float3 pos = swayed_position(in, v, globals, frame, vertexId, terrainVertexBuffer, foliage);
     out.position = proj.ProjMat * terrain.ModelViewMat * float4(pos, 1.0);
     out.position.y = -out.position.y; // match the backend's GL-style render target layout
-    out.sphericalDistance = length(pos);
+    float dist = length(pos);
+    out.sphericalDistance = dist;
     out.cylindricalDistance = max(length(pos.xz), abs(pos.y));
     out.color = v.color;
 #if defined(MC_WAVING_DEBUG) && defined(MC_WAVING)
-    out.color.rgb = foliage_debug_color(v.UV0, vertexId, in.BufferStartOffsets, terrainVertexBuffer, foliage);
+    out.color.rgb = foliage_debug_color(v, vertexId, in.BufferStartOffsets, terrainVertexBuffer, foliage);
 #endif
     out.uv0 = v.UV0;
     out.light = v.UV2;
-    float dist = length(pos);
     out.chunkVisibility = mix(1.0, in.ChunkVisibility, clamp((dist - 16.0) / 16.0, 0.0, 1.0));
     out.worldPos = pos;
     return out;
@@ -636,6 +636,38 @@ struct ShadowOut {
     float tintSpread;  // > 0.08 for biome-tinted blocks: foliage, water
 };
 
+struct ShadowDepthOut {
+    float4 position [[position]];
+};
+
+// Depth-only shadow vertex for solid terrain: no foliage waving, no colour/UV/lightmap unpack (3 buffer reads total).
+vertex ShadowDepthOut shadow_vertex_solid(VertexIn in [[stage_in]],
+                                          constant Globals &globals [[buffer(IDX_GLOBALS)]],
+                                          constant FrameData &frame [[buffer(IDX_FRAME)]],
+                                          texture_buffer<uint, access::read> terrainVertexBuffer [[texture(IDX_TERRAIN_VERTEX_BUFFER)]],
+                                          uint vertexId [[vertex_id]]) {
+    float3 localPos = decode_terrain_position(terrainVertexBuffer, in.BufferStartOffsets, vertexId);
+    float3 pos = localPos + float3(in.ChunkPosition - int3(globals.CameraBlockPos)) + float3(globals.CameraOffset) + frame.camToAnchor.xyz;
+    return {frame.shadowMat * float4(pos, 1.0)};
+}
+
+// Shadow vertex for translucent terrain (water, glass, ice): needs UV/colour for transmission, never waves.
+vertex ShadowOut shadow_vertex_still(VertexIn in [[stage_in]],
+                                     constant Globals &globals [[buffer(IDX_GLOBALS)]],
+                                     constant FrameData &frame [[buffer(IDX_FRAME)]],
+                                     texture_buffer<uint, access::read> terrainVertexBuffer [[texture(IDX_TERRAIN_VERTEX_BUFFER)]],
+                                     uint vertexId [[vertex_id]]) {
+    PulledVertex v = decode_terrain_vertex(terrainVertexBuffer, in.BufferStartOffsets, vertexId);
+    ShadowOut out;
+    float3 pos = camera_relative(in, v, globals) + frame.camToAnchor.xyz;
+    out.position = frame.shadowMat * float4(pos, 1.0);
+    out.mapUV = float2(out.position.x * 0.5 + 0.5, 0.5 - out.position.y * 0.5);
+    out.uv0 = v.UV0;
+    out.color = v.color.rgb;
+    out.tintSpread = max(v.color.r, max(v.color.g, v.color.b)) - min(v.color.r, min(v.color.g, v.color.b));
+    return out;
+}
+
 vertex ShadowOut shadow_vertex(VertexIn in [[stage_in]],
                                constant Globals &globals [[buffer(IDX_GLOBALS)]],
                                constant FrameData &frame [[buffer(IDX_FRAME)]],
@@ -724,7 +756,7 @@ vertex MotionOut motion_vertex(VertexIn in [[stage_in]],
         // Render targets sit in flipped GL row order, so uv.y already grows with Metal texture row y.
         out.motion = (prevUv - curUv) * size;
     }
-    out.coverage = foliage_vertex_kind(v.UV0, vertexId, in.BufferStartOffsets, terrainVertexBuffer, foliage) != FOLIAGE_NONE ? 1.0 : 0.0;
+    out.coverage = foliage_vertex_kind(v, vertexId, in.BufferStartOffsets, terrainVertexBuffer, foliage) != FOLIAGE_NONE ? 1.0 : 0.0;
     return out;
 }
 

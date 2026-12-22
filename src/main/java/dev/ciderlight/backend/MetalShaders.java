@@ -753,7 +753,8 @@ public final class MetalShaders implements Destroyable {
     private long buildTerrainShadowState(final boolean cutout, final int[] descriptor) {
         long library = this.shadowLibrary();
         return MetalNative.pipelineCreate(
-            this.device.context(), library, "shadow_vertex", cutout ? library : 0L, cutout ? "shadow_fragment_cutout" : "", descriptor,
+            this.device.context(), library, cutout ? "shadow_vertex" : "shadow_vertex_solid",
+            cutout ? library : 0L, cutout ? "shadow_fragment_cutout" : "", descriptor,
             cutout ? SHADOW_CUTOUT_STATE : SHADOW_SOLID_STATE
         );
     }
@@ -761,7 +762,7 @@ public final class MetalShaders implements Destroyable {
     private long buildTranslucentShadowState(final int[] descriptor) {
         long library = this.shadowLibrary();
         return MetalNative.pipelineCreate(
-            this.device.context(), library, "shadow_vertex", library, "shadow_fragment_translucent", translucentShadowDescriptor(descriptor),
+            this.device.context(), library, "shadow_vertex_still", library, "shadow_fragment_translucent", translucentShadowDescriptor(descriptor),
             SHADOW_TRANSLUCENT_STATE
         );
     }
@@ -1101,7 +1102,9 @@ public final class MetalShaders implements Destroyable {
                 this.vertexLayout = vertexLayout;
             }
         }
-        return MetalNative.libraryCreate(this.device.context(), vertexLayout + header(idx, kind) + this.terrainSource);
+        // Only cutout terrain carries waving foliage (leaves, plants, vines); solid and translucent skip the extra pulls.
+        String wavingPrefix = kind == PipelineFlags.KIND_CUTOUT ? vertexLayout : "";
+        return MetalNative.libraryCreate(this.device.context(), wavingPrefix + header(idx, kind) + this.terrainSource);
     }
 
     /**
